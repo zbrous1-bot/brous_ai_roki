@@ -4479,23 +4479,7 @@
   box-shadow: 0 8px 24px rgba(239,68,68,0.25);
 }
 
-/* ── UI pass: compact chrome, slim recs, peek, rating-as ── */
-.rating-as-pill {
-  position: sticky;
-  top: 8px;
-  z-index: 40;
-  display: inline-flex;
-  align-items: center;
-  margin: 0 0 8px;
-  padding: 4px 10px;
-  border-radius: 9999px;
-  font-size: 11px;
-  font-weight: 700;
-  color: #fafafa;
-  background: rgba(24,24,27,0.92);
-  border: 1px solid var(--profile-accent, #dc2626);
-  box-shadow: 0 4px 16px rgba(0,0,0,0.25);
-}
+/* ── UI pass: compact chrome, slim recs, peek ── */
 .profile-bar {
   margin-bottom: 6px;
 }
@@ -4984,7 +4968,6 @@
     max-width: 100%;
     border-radius: 16px;
   }
-  .rating-as-pill { max-width: 100%; }
   .home-status-bar { flex-wrap: nowrap; gap: 6px; min-width: 0; }
   .home-status-chip {
     padding: 8px 8px;
@@ -5225,26 +5208,11 @@
   .starter-rate-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 }
 
-/* 4. Phones: the profile switcher hides behind the sticky "Rating as …" pill. */
-.rating-as-pill {
-  font-family: inherit;
-  -webkit-appearance: none;
-  appearance: none;
-  cursor: default;
-  pointer-events: none;
-}
+/* 4. Phones: the in-page profile bar is hidden; the header chip opens it as a dropdown
+   (styles for both are in the "UI pass 2" block at the end of this file). */
 @media (max-width: 640px) {
   .profile-bar { display: none; }
-  .profile-bar.expanded { display: flex; margin-bottom: 6px; }
-  .rating-as-pill { cursor: pointer; pointer-events: auto; padding: 6px 12px; }
-  .rating-as-pill::after {
-    content: "▾";
-    margin-left: 6px;
-    font-size: 10px;
-    opacity: 0.85;
-    transition: transform 0.15s ease;
-  }
-  .rating-as-pill[aria-expanded="true"]::after { transform: rotate(180deg); }
+  .profile-bar.expanded { display: flex; }
   .nav-icon-btn { min-width: 40px; min-height: 40px; font-size: 16px; }
 }
 
@@ -5341,3 +5309,169 @@ html:not(.light) .section-header { color: #8e8e98; }
 
 /* Play buttons only show once a Streaming Engine is reachable (see js/roku-play.js). */
 body.engine-offline .roku-play-btn { display: none !important; }
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   UI pass 2: Library buttons, tap targets, detail popup, profile chip, setup card,
+   Library controls. Kept together at the end so it is easy to find and to revert.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* Library "Next up": the same button look as the For You hero. The th-* colours were scoped
+   to .tonight-hero-actions only, so here Watched / Random / Remove rendered as bare text. */
+.library-next-actions .th-primary { background: #047857; color: #fff; }
+.library-next-actions .th-primary:hover { background: #059669; }
+.library-next-actions .th-secondary { background: rgba(39,39,42,0.9); border-color: #3f3f46; color: #e4e4e7; }
+.library-next-actions .th-secondary:hover { background: #3f3f46; }
+.library-next-actions .th-ghost { background: transparent; border-color: #3f3f46; color: #a1a1aa; }
+.library-next-actions .th-ghost:hover { color: #e4e4e7; border-color: #52525b; }
+.library-next-actions button:active { transform: scale(0.97); }
+
+/* Remove (×) on queue posters: 28px to look at, a 44px target to tap (the ::after reaches
+   9px past the 1px border on every side: 26 + 18 = 44). It was an 18px inline-styled circle. */
+.lib-x {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+  color: #f87171;
+  background: rgba(39,39,42,0.9);
+  border: 1px solid #3f3f46;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.lib-x::after { content: ""; position: absolute; inset: -9px; }
+.lib-x:hover { background: #3f3f46; color: #fca5a5; }
+
+/* The action buttons under watched / disliked / passed cards are 11px pills about 24px tall.
+   Give touch screens a comfortable target without changing the desktop look. */
+@media (pointer: coarse), (max-width: 767px) {
+  .library-card .lib-actions button { min-height: 36px; min-width: 36px; }
+}
+
+/* Detail popup: actions first and always on one row; Close moves out of the way. The footer
+   used to be [Close][Queue][Watched][Pass] in one row, which wrapped "+ Queue" onto two
+   lines and let "Watched" spill out of its pill at phone width. */
+#modal-footer { flex-wrap: wrap; align-items: stretch; }
+#modal-actions-row {
+  order: -1;
+  flex: 1 1 100%;
+  margin-top: 0 !important;
+  flex-wrap: nowrap !important;
+}
+#modal-actions-row button {
+  flex: 1 1 0 !important;
+  min-width: 0 !important;
+  white-space: nowrap;
+  min-height: 44px;
+  padding-left: 10px !important;
+  padding-right: 10px !important;
+}
+#modal-actions-row button#ma-pass { flex: 0 0 auto !important; }
+#detail-modal [aria-label="Close details"] { min-width: 40px; min-height: 40px; display: flex; align-items: center; justify-content: center; }
+@media (min-width: 641px) {
+  /* Room for everything on one line: Queue, Watched, Pass, then Close. */
+  #modal-footer { flex-wrap: nowrap; align-items: center; }
+  #modal-actions-row { order: 0; flex: 1 1 auto; }
+}
+@media (max-width: 640px) {
+  /* The ✕ at the top and tapping the backdrop already close it. */
+  #modal-footer > button[onclick="closeModal()"] { display: none; }
+}
+
+/* Profile chip in the sticky header (replaces the in-page "Rating as" pill). */
+.nav-profile-chip {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  min-height: 34px;
+  padding: 3px 10px 3px 4px;
+  border-radius: 9999px;
+  border: 1px solid var(--profile-accent, #dc2626);
+  background: rgba(24,24,27,0.92);
+  color: #fafafa;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.npc-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 800;
+  color: #fff;
+  background: var(--profile-accent, #dc2626);
+}
+.npc-caret { font-size: 10px; opacity: 0.85; transition: transform 0.15s ease; }
+.nav-profile-chip[aria-expanded="true"] .npc-caret { transform: rotate(180deg); }
+@media (max-width: 380px) { .npc-name { display: none; } }  /* avatar + colour still say who it is */
+
+/* Phones: always show the chip; the profile bar opens under the header as a dropdown. */
+@media (max-width: 640px) {
+  .nav-profile-chip { display: inline-flex; }
+  /* The brand gives way first (ellipsis); the chip and the gear never get clipped. */
+  .nav-brand { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+  .nav-links { flex-shrink: 0; overflow: visible; }
+  .profile-bar.expanded {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    z-index: 95;
+    margin: 0;
+    padding: 10px;
+    background: rgba(24,24,27,0.98);
+    border: 1px solid rgba(63,63,70,0.9);
+    border-radius: 16px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.55);
+  }
+}
+/* Wider screens: the in-page bar is the switcher, so the chip only appears once it has
+   scrolled out of sight (body.profile-bar-offscreen is set from profiles.js). */
+@media (min-width: 641px) {
+  body.profile-bar-offscreen .nav-profile-chip { display: inline-flex; }
+}
+
+/* Setup card, once started: title, what's next, progress bar. Steps and the starter grid come
+   back with the "Steps" toggle. */
+.cold-start-toggle {
+  display: none;
+  align-self: flex-start;
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 5px 10px;
+  border-radius: 9999px;
+  border: 1px solid rgba(63,63,70,0.9);
+  background: rgba(39,39,42,0.9);
+  color: #d4d4d8;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cold-start.can-collapse .cold-start-toggle { display: inline-flex; }
+.cold-start.compact { padding: 10px 12px; }
+.cold-start.compact .cold-start-header { margin-bottom: 8px; }
+.cold-start.compact .cold-start-steps,
+.cold-start.compact .starter-rate-section { display: none; }
+
+/* Library: search and sort on one row on phones, as on desktop. */
+@media (max-width: 767px) {
+  .library-tools { flex-direction: row; align-items: center; }
+  #library-search { width: 100%; }
+  #library-sort { width: auto; max-width: 46%; flex: 0 0 auto; }
+}

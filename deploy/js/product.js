@@ -309,8 +309,16 @@ async function promptPwaInstall() {
 function updateTasteFormingMeter() {
   const el = document.getElementById('taste-forming-meter');
   if (!el) return;
-  const n = (watchedList || []).length;
+  // Count rated titles, the same number the setup card uses. This used to count every watched
+  // title, so the two meters could disagree, and both showed at once.
+  const n = typeof ratedCount === 'function' ? ratedCount() : (watchedList || []).length;
   const target = typeof COLD_START_TARGET !== 'undefined' ? COLD_START_TARGET : 8;
+  // While the setup card is on screen it already shows this progress.
+  const setup = document.getElementById('cold-start');
+  if (setup && !setup.classList.contains('hidden')) {
+    el.classList.add('hidden');
+    return;
+  }
   const pct = Math.min(100, Math.round((n / target) * 100));
   if (n >= target) {
     el.classList.add('hidden');
@@ -339,7 +347,7 @@ function initProductLayer() {
   renderWeeklyRecap();
   renderRatingsHealth();
   updateTasteFormingMeter();
-  updateRatingAsPill();
+  updateProfileChip();
   applyRecDensity();
   syncInsightStrip();
   // Hook settings open to refresh taste explain
@@ -369,7 +377,7 @@ function refreshProductChrome() {
     renderRatingsHealth();
     updateTasteFormingMeter();
     renderTasteExplainPanel();
-    updateRatingAsPill();
+    updateProfileChip();
     syncInsightStrip();
     applyRecDensity();
   } catch (_) {}
@@ -382,13 +390,20 @@ function syncInsightStrip() {
   strip.classList.toggle('hidden', kids.length === 0);
 }
 
-function updateRatingAsPill() {
-  const el = document.getElementById('rating-as-pill');
-  if (!el || typeof getProfile !== 'function') return;
+// The sticky header chip that always shows who is active (see toggleProfileBar in profiles.js).
+function updateProfileChip() {
+  const chip = document.getElementById('nav-profile-chip');
+  if (!chip || typeof getProfile !== 'function') return;
   const p = getProfile(typeof activeProfileId === 'function' ? activeProfileId() : 'me');
   const together = typeof togetherMode !== 'undefined' && togetherMode;
-  el.textContent = together ? `Picks for both · rating as ${p.name}` : `Rating as ${p.name}`;
-  el.style.setProperty('--profile-accent', together ? '#f59e0b' : (p.accent || '#dc2626'));
+  const avatar = document.getElementById('npc-avatar');
+  const name = document.getElementById('npc-name');
+  if (avatar) avatar.textContent = together ? '👥' : (p.name || '?').charAt(0).toUpperCase();
+  if (name) name.textContent = together ? 'Both' : p.name;
+  chip.style.setProperty('--profile-accent', together ? '#f59e0b' : (p.accent || '#dc2626'));
+  const label = together ? `Picks for both, rating as ${p.name}. Switch profile` : `Rating as ${p.name}. Switch profile`;
+  chip.setAttribute('aria-label', label);
+  chip.title = label;
 }
 
 // ── Density ────────────────────────────────────────────────────────────────

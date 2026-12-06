@@ -63,7 +63,7 @@
       const td = document.getElementById('tab-disliked-count');
       if (td) td.textContent = `(${dislikedList.length})`;
       const tni = document.getElementById('tab-notinterested-count');
-      if (tni) tni.textContent = notInterestedList.length ? `(${notInterestedList.length})` : '';
+      if (tni) tni.textContent = `(${notInterestedList.length})`; // always a number, like the other tabs (it used to leave an empty pill at 0)
 
       // Mini stats row
       renderPersonalStats();

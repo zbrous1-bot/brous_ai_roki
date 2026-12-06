@@ -458,10 +458,10 @@
         const imdbSearchUrl = `https://www.imdb.com/find/?q=${encodeURIComponent(itemTitle + (year ? ' ' + year : ''))}&s=tt&ttype=ft`;
         const rtSearchUrl = rtUrl(itemTitle, mediaType);
         html += `<div class="library-item library-item-v2 library-card" data-id="${item.id}" data-media-type="${mediaType}" style="position:relative;">
-          <button onclick="removeFromToWatch(${item.id}, '${mediaType}')" aria-label="Remove ${itemTitleSafe} from To Watch" title="Remove from To Watch" style="position:absolute;top:7px;right:8px;width:18px;height:18px;font-size:11px;line-height:1;background:rgba(39,39,42,0.85);border:1px solid #3f3f46;border-radius:50%;color:#f87171;display:flex;align-items:center;justify-content:center;z-index:1;">×</button>
+          <button type="button" class="lib-x" onclick="removeFromToWatch(${item.id}, '${mediaType}')" aria-label="Remove ${itemTitleSafe} from To Watch" title="Remove from To Watch">×</button>
           <div class="lib-poster">${posterImg}</div>
           <div class="lib-body flex-1">
-            <div class="lib-title" style="padding-right:18px;">${itemTitleSafe}</div>
+            <div class="lib-title" style="padding-right:24px;">${itemTitleSafe}</div>
             <div class="lib-meta">
               ${year ? `<span class="text-[10px] text-zinc-500">${year}</span>` : ''}
               ${topGenre ? `<span class="library-genre-tag">${topGenre}</span>` : ''}

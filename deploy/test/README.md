@@ -19,12 +19,16 @@ Uses Node's built-in test runner.
 
 Starts the real Worker behind a small local server (KV in memory, TMDB and xAI faked, `_headers`
 applied) and drives the app in Chromium: first push after a pull, a rejected password not being
-retried, transfer links, deletions across two devices, the CSP, and the Curator. Playwright is not
+retried, transfer links, deletions across two devices, the CSP, the Curator, and the layout of the header,
+profile switcher, setup card, Library and detail popup at 360, 390 and 1280 px wide. Playwright is not
 a project dependency, so install it first:
 
 ```bash
 npm i --no-save playwright && npx playwright install chromium
 ```
+
+The suite also checks layout (phone and desktop widths), which needs the built `tailwind.css`. It builds
+that file itself when it is missing, using the Tailwind from `npm ci`.
 
 To compare against another version of the code, point either suite at it:
 

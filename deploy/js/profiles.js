@@ -144,22 +144,54 @@
     // always visible rather than tucked into a menu — the costly mistake with per-person
     // libraries is rating a film onto the wrong one, and that only happens when you can't
     // see who you're signed in as.
-    // On phones the switcher is collapsed behind the sticky "Rating as …" pill so it
-    // stops eating a row of vertical space; on wider screens it is always visible and
-    // these are no-ops (CSS ignores .expanded there).
+    // The sticky header always carries a chip showing who is active (#nav-profile-chip). It
+    // replaces a "Rating as …" pill that sat in the page flow: that pill took a full row on
+    // every phone tab, and its position:sticky never worked because the header covered it.
+    //  - Phones: the in-page bar is hidden, and the chip opens it as a dropdown under the
+    //    header. Choosing a profile, tapping outside, or Escape closes it.
+    //  - Wider screens: the in-page bar is always visible, so the chip only shows once that
+    //    bar has scrolled away, and tapping it scrolls back up to it.
+    const PHONE_QUERY = '(max-width: 640px)';
+    function isPhoneLayout() { return window.matchMedia(PHONE_QUERY).matches; }
+
+    function setProfileBarOpen(open) {
+      const bar = document.getElementById('profile-bar');
+      const chip = document.getElementById('nav-profile-chip');
+      if (!bar) return;
+      if (open) {
+        const nav = document.getElementById('sticky-nav');
+        bar.style.top = (nav ? Math.round(nav.getBoundingClientRect().bottom) + 6 : 64) + 'px';
+      }
+      bar.classList.toggle('expanded', open);
+      if (chip) chip.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
     function toggleProfileBar() {
       const bar = document.getElementById('profile-bar');
-      const pill = document.getElementById('rating-as-pill');
       if (!bar) return;
-      const open = bar.classList.toggle('expanded');
-      if (pill) pill.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (!isPhoneLayout()) {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      setProfileBarOpen(!bar.classList.contains('expanded'));
     }
-    function closeProfileBar() {
+    function closeProfileBar() { setProfileBarOpen(false); }
+
+    // Dropdown housekeeping, plus the "bar scrolled out of view" flag the chip's CSS reads.
+    (function wireProfileBar() {
+      document.addEventListener('click', (e) => {
+        const bar = document.getElementById('profile-bar');
+        if (!bar || !bar.classList.contains('expanded')) return;
+        if (bar.contains(e.target) || e.target.closest('#nav-profile-chip')) return;
+        closeProfileBar();
+      });
+      document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeProfileBar(); });
       const bar = document.getElementById('profile-bar');
-      const pill = document.getElementById('rating-as-pill');
-      if (bar) bar.classList.remove('expanded');
-      if (pill) pill.setAttribute('aria-expanded', 'false');
-    }
+      if (bar && 'IntersectionObserver' in window) {
+        new IntersectionObserver(([entry]) => {
+          document.body.classList.toggle('profile-bar-offscreen', !entry.isIntersecting);
+        }, { rootMargin: '-64px 0px 0px 0px' }).observe(bar);
+      }
+    })();
 
     function renderProfileSwitcher() {
       const wrap = document.getElementById('profile-switcher');
@@ -200,5 +232,5 @@
           note.classList.add('hidden');
         }
       }
-      if (typeof updateRatingAsPill === 'function') updateRatingAsPill();
+      if (typeof updateProfileChip === 'function') updateProfileChip();
     }

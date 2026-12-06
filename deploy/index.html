@@ -32,6 +32,15 @@
       <button type="button" class="nav-link nav-page-link" id="nav-curator" onclick="switchMainTab('curator')">Curator</button>
       <button type="button" class="nav-link nav-page-link" id="nav-browse" onclick="switchMainTab('browse')">Browse</button>
       <button type="button" class="nav-link nav-page-link" id="nav-watched" onclick="switchMainTab('watched')">Library</button>
+      <!-- Who is active, always visible in the sticky header. On phones it opens the profile
+           switcher as a dropdown; on wider screens the in-page bar is the switcher and this
+           chip only appears once that bar has scrolled out of view. -->
+      <button type="button" id="nav-profile-chip" class="nav-profile-chip" aria-expanded="false" aria-controls="profile-bar"
+        title="Switch profile" aria-label="Switch profile" onclick="toggleProfileBar()">
+        <span class="npc-avatar" id="npc-avatar" aria-hidden="true">Z</span>
+        <span class="npc-name" id="npc-name">Zach</span>
+        <span class="npc-caret" aria-hidden="true">▾</span>
+      </button>
       <button id="settings-btn" onclick="showSettings()" title="Settings" aria-label="Settings"
         class="nav-icon-btn">⚙︎</button>
     </div>
@@ -49,7 +58,6 @@
       <div id="profile-switcher" class="profile-switcher" role="group" aria-label="Active profile"></div>
       <span id="profile-mode-note" class="profile-mode-note hidden"></span>
     </div>
-    <button type="button" id="rating-as-pill" class="rating-as-pill" aria-live="polite" aria-expanded="false" aria-controls="profile-bar" title="Switch profile" onclick="toggleProfileBar()">Rating as Zach</button>
 
     <!-- ═══ MAIN PAGE TAB BAR (mobile primary nav; hidden on desktop) ═══ -->
     <div class="main-tab-bar" role="tablist" aria-label="Main sections">
@@ -109,8 +117,9 @@
         <div class="cold-start-header">
           <div>
             <div class="cold-start-title">Set up your engine</div>
-            <div class="cold-start-sub">Personal picks need your services and a few ratings.</div>
+            <div class="cold-start-sub" id="cold-start-sub">Personal picks need your services and a few ratings.</div>
           </div>
+          <button type="button" class="cold-start-toggle" id="cold-start-toggle" onclick="toggleColdStart()" aria-expanded="false" aria-controls="cold-start">Steps ▾</button>
           <button type="button" class="cold-start-dismiss" onclick="dismissColdStart()" title="Hide setup" aria-label="Hide setup">✕</button>
         </div>
         <div class="cold-start-progress" role="progressbar" aria-label="Setup progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="cs-progress-fill"></span></div>
@@ -425,7 +434,7 @@
           <button onclick="switchPersonalTab('towatch')" id="tab-towatch" class="personal-tab active">To Watch <span id="tab-towatch-count">(0)</span></button>
           <button onclick="switchPersonalTab('watched')" id="tab-watched" class="personal-tab">Watched <span id="tab-watched-count">(0)</span></button>
           <button onclick="switchPersonalTab('disliked')" id="tab-disliked" class="personal-tab">Disliked <span id="tab-disliked-count">(0)</span></button>
-          <button onclick="switchPersonalTab('notinterested')" id="tab-notinterested" class="personal-tab">Passed <span id="tab-notinterested-count"></span></button>
+          <button onclick="switchPersonalTab('notinterested')" id="tab-notinterested" class="personal-tab">Passed <span id="tab-notinterested-count">(0)</span></button>
         </div>
         <button id="lists-toggle" onclick="toggleAllLists()" class="ml-0.5 text-[10px] px-1.5 py-0.5 bg-zinc-800 border border-zinc-700 rounded-lg flex-shrink-0 hover:bg-zinc-700 transition-colors" title="Hide all lists">▾</button>
       </div>
@@ -434,7 +443,6 @@
           <div id="library-next-up" class="library-next-up hidden" aria-live="polite"></div>
           <div class="flex justify-between mb-1.5 text-xs px-0.5">
             <div class="font-medium text-zinc-400">Your queue</div>
-            <button onclick="pickRandomToWatch()" class="text-[10px] px-2 py-0.5 bg-zinc-800 border border-zinc-700 rounded-lg hover:bg-zinc-700 transition-colors">Random</button>
           </div>
           <div id="to-watch-content" class="grid grid-cols-2 sm:grid-cols-3 gap-3 overflow-auto" style="max-height:calc(100vh - 300px);"></div>
         </div>
@@ -602,7 +610,7 @@
             <div id="modal-availability"></div>
           </div>
 
-          <div class="flex gap-2 sm:gap-3">
+          <div id="modal-footer" class="flex gap-2 sm:gap-3">
             <button id="modal-add-button"
                     class="flex-1 px-4 sm:px-5 py-2 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-400 text-white text-sm font-semibold rounded-3xl">
               Add to My List

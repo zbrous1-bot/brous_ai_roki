@@ -18,7 +18,17 @@ function dismissColdStart() {
   updateColdStartUI();
 }
 
+// Once someone has picked a service or rated anything, the setup card shrinks to a
+// two-line strip (title, what's next, progress bar) so the actual pick is the first thing on
+// the page, most of all on a phone. This flag is the person asking for the full steps back.
+let _coldStartExpanded = false;
+function toggleColdStart() {
+  _coldStartExpanded = !_coldStartExpanded;
+  updateColdStartUI();
+}
+
 function scrollToStarterRates() {
+  if (!_coldStartExpanded) { _coldStartExpanded = true; updateColdStartUI(); }
   const sec = document.getElementById('starter-rate-section');
   if (sec) {
     sec.classList.remove('hidden');
@@ -40,6 +50,7 @@ function updateColdStartUI() {
   // A true first run (no ratings) still shows setup until it is dismissed.
   const show = !ratesOk && !dismissed;
   root.classList.toggle('hidden', !show);
+  if (typeof updateTasteFormingMeter === 'function') updateTasteFormingMeter(); // it hides while this card shows
   // The three stat chips read "— / 0 / 0" on a fresh profile, which tells a new user
   // nothing and pushes setup down the page. Show them once setup is done or dismissed.
   const statBar = document.getElementById('home-command-grid');
@@ -84,9 +95,29 @@ function updateColdStartUI() {
     ? `${rated} rated — engine is warming up`
     : `${rated} / ${COLD_START_TARGET} — trains recommendations`;
 
+  // Compact once started (see _coldStartExpanded). A true first run keeps the full card.
+  const started = servicesOk || rated > 0;
+  const compact = started && !_coldStartExpanded;
+  root.classList.toggle('can-collapse', started);
+  root.classList.toggle('compact', compact);
+  const toggle = document.getElementById('cold-start-toggle');
+  if (toggle) {
+    toggle.textContent = compact ? 'Steps ▾' : 'Hide ▴';
+    toggle.setAttribute('aria-expanded', compact ? 'false' : 'true');
+  }
+  const sub = document.getElementById('cold-start-sub');
+  if (sub) {
+    const left = Math.max(0, COLD_START_TARGET - rated);
+    sub.textContent = !compact
+      ? 'Personal picks need your services and a few ratings.'
+      : !servicesOk
+        ? `Next: pick your streaming services. ${rated} of ${COLD_START_TARGET} ratings so far.`
+        : `Next: rate ${left} more title${left === 1 ? '' : 's'} to sharpen your picks.`;
+  }
+
   const starter = document.getElementById('starter-rate-section');
   if (starter) {
-    if (!ratesOk) {
+    if (!ratesOk && !compact) {
       starter.classList.remove('hidden');
       loadStarterRateGrid();
     } else {
@@ -118,7 +149,7 @@ async function loadStarterRateGrid(force) {
       .slice(0, 12);
 
     if (!picks.length) {
-      grid.innerHTML = `<div class="text-xs text-zinc-500 col-span-full py-4 text-center">No starter titles available. Use Browse to rate films you’ve seen.</div>`;
+      grid.innerHTML = `<div class="text-xs text-zinc-400 col-span-full py-4 text-center">Nothing to suggest right now. You can rate films you’ve seen from Browse instead.<br><button type="button" class="starter-retry" onclick="switchMainTab('browse')">Open Browse</button></div>`;
       _starterLoaded = true;
       return;
     }
