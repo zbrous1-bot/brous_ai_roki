@@ -39,6 +39,12 @@ jobs:
         working-directory: deploy
         run: npm ci || npm install
 
+      # Worker, sync-merge, transfer-link and loader tests (no extra dependencies). A failure
+      # here stops the deploy before anything is published.
+      - name: Run tests
+        working-directory: deploy
+        run: npm test
+
       # --- Frontend (Cloudflare Pages) ---
       # Stages the static files (index.html, manifest.json, js/, styles.css) into
       # .pages-dist, then deploys that directory to the brous-movie-engine Pages
@@ -69,9 +75,10 @@ jobs:
             local url="https://brous-movie-engine.pages.dev${path}?smoketest=${GITHUB_RUN_ID}-${RANDOM}"
             local body
             body=$(curl -s --max-time 10 "$url")
-            [[ "$body" != "<!DOCTYPE"* ]]
+            # An empty body (curl failed or timed out) must not count as a pass.
+            [[ -n "$body" && "$body" != "<!DOCTYPE"* ]]
           }
-          for path in /js/watchlist.js /js/store.js /js/transfer.js /styles.css; do
+          for path in /js/watchlist.js /js/store.js /js/transfer.js /js/vendor/pako.min.js /js/vendor/qrcode.min.js /styles.css; do
             ok=0
             for attempt in 1 2 3 4 5; do
               if check "$path"; then
