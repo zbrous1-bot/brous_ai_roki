@@ -20,11 +20,14 @@
 
     async function ensureTransferLibs() {
       const jobs = [];
+      // Both libraries are served from this site (js/vendor, see its README) instead of a
+      // CDN. This page keeps the shared password in localStorage, so every script that runs
+      // on it has to be one we ship; an unpinned third-party script could read it.
       if (typeof pako === 'undefined') {
-        jobs.push(loadScriptOnce('https://cdn.jsdelivr.net/npm/pako@2.1.0/dist/pako.min.js'));
+        jobs.push(loadScriptOnce('js/vendor/pako.min.js'));
       }
       if (typeof QRCode === 'undefined') {
-        jobs.push(loadScriptOnce('https://cdn.jsdelivr.net/npm/qrcode/build/qrcode.min.js'));
+        jobs.push(loadScriptOnce('js/vendor/qrcode.min.js'));
       }
       if (jobs.length) await Promise.all(jobs);
     }
@@ -272,28 +275,14 @@
           qrArea.appendChild(cap);
         });
       } else {
-        // Fallback to API if qrcode.js didn't load
-        const enc = encodeURIComponent(url);
-        const apiUrl = `https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${enc}&margin=8`;
-        const img = new Image(220, 220);
-        img.alt = 'QR Code';
-        img.style.cssText = 'border-radius:12px;background:#fff;display:block;margin:0 auto;';
-        img.onerror = () => {
-          qrArea.innerHTML = `<div style="padding:16px;background:#1c1917;border:1px solid #3f3f46;border-radius:12px;text-align:center;max-width:220px;margin:0 auto;">
-            <div style="font-size:20px;margin-bottom:6px;">📋</div>
-            <div style="font-size:12px;color:#d4d4d8;font-weight:600;margin-bottom:4px;">QR unavailable</div>
-            <div style="font-size:11px;color:#a1a1aa;">Tap Copy Link and send via iMessage.</div>
-          </div>`;
-        };
-        img.onload = () => {
-          qrArea.innerHTML = '';
-          qrArea.appendChild(img);
-          const cap = document.createElement('div');
-          cap.style.cssText = 'font-size:11px;color:#71717a;margin-top:8px;text-align:center;';
-          cap.textContent = 'Scan with your phone camera';
-          qrArea.appendChild(cap);
-        };
-        img.src = apiUrl;
+        // There used to be a fallback here that sent the whole link, which holds your entire
+        // library, to a third-party QR website. The QR library now ships with the app, so
+        // there is nothing to fall back to: just say so and point at Copy Link.
+        qrArea.innerHTML = `<div style="padding:16px;background:#1c1917;border:1px solid #3f3f46;border-radius:12px;text-align:center;max-width:220px;margin:0 auto;">
+          <div style="font-size:20px;margin-bottom:6px;">📋</div>
+          <div style="font-size:12px;color:#d4d4d8;font-weight:600;margin-bottom:4px;">QR unavailable</div>
+          <div style="font-size:11px;color:#a1a1aa;">Tap Copy Link and send via iMessage.</div>
+        </div>`;
       }
     }
 
@@ -520,10 +509,17 @@
 
         // New Horror Roki inits
         // One-time seed: if new lists empty but legacy watchlist has data, treat legacy as To Watch
-        if ((!toWatchList || toWatchList.length === 0) && watchlist && watchlist.length > 0) {
-          toWatchList = watchlist.map(x => ({...x}));
-          Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList));
+        // One-time migration of the pre-To-Watch "My List". After it has run, `watchlist` only
+        // mirrors To Watch (see mirrorLegacyWatchlist), so an emptied queue stays empty.
+        const legacyMigratedKey = `brous_legacy_list_migrated_${Store.getProfile()}`;
+        if (!Store.getItem(legacyMigratedKey)) {
+          if ((!toWatchList || toWatchList.length === 0) && watchlist && watchlist.length > 0) {
+            toWatchList = watchlist.map(x => ({...x}));
+            Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList));
+          }
+          Store.setItem(legacyMigratedKey, '1');
         }
+        mirrorLegacyWatchlist();
         // Re-sync legacy exclusion set from all lists (watched disappear fix)
         watchedIds = new Set([...toWatchList, ...watchedList, ...dislikedList, ...notInterestedList, ...watchlist].map(w => `${w.id}:${w._mediaType || 'movie'}`));
         if (typeof updateAllLibraryRenders === 'function') updateAllLibraryRenders();
@@ -594,7 +590,7 @@
         console.error('Error in boot():', e);
         var banner = document.createElement('div');
         banner.style.cssText = 'position:fixed;top:0;left:0;right:0;background:#b91c1c;color:#fff;padding:12px;z-index:999999;font-size:13px;';
-        banner.innerHTML = 'Error during app initialization: ' + e.message + '<br>Check Console (F12) for full stack. Try hard refresh (Ctrl/Cmd+Shift+R) or clear site data.';
+        banner.textContent = 'Error during app initialization: ' + e.message + ' Check Console (F12) for full stack. Try hard refresh (Ctrl/Cmd+Shift+R) or clear site data.';
         if (document.body) document.body.insertBefore(banner, document.body.firstChild);
       }
     }
@@ -608,23 +604,27 @@
 
     async function managePassword() {
       const current = Store.getItem('brous_password');
-      if (current) {
-        if (confirm('Password is currently set. Clear it and enter a new one?')) {
+      // The saved password is only replaced after the new one is verified below, so cancelling
+      // or mistyping never leaves this browser without the one that was working.
+      const entered = prompt(current
+        ? 'Enter the new shared password. Leave it blank to remove the saved one.'
+        : 'Enter the shared password (matches your Worker PASSWORD secret):');
+      if (entered === null) return; // cancelled — leave state untouched
+      if (!entered) {
+        if (current && confirm('Remove the saved password from this browser?')) {
           Store.removeItem('brous_password');
           apiPassword = '';
-        } else {
-          return;
+          if (typeof updateSettingsPassStatus === 'function') updateSettingsPassStatus();
         }
+        return;
       }
-      const entered = prompt('Enter the shared password (matches your Worker PASSWORD secret):');
-      if (!entered) return; // cancelled or empty — leave state untouched, no false "saved" message
 
       // Verify against the live backend before claiming success, so a typo is never silently treated as correct.
       const base = apiBase.replace(/\/+$/, '');
       let verifyRes;
       try {
         verifyRes = await fetch(base + '/api/data/check', {
-          headers: { 'Authorization': 'Basic ' + btoa('user:' + entered) },
+          headers: { 'Authorization': basicAuthHeader(entered) },
         });
       } catch (err) {
         alert('Could not reach the Worker to verify the password (network error). Not saved — try again.');
@@ -643,6 +643,7 @@
       apiPassword = entered;
       Store.setItem('brous_password', apiPassword);
       clearPasswordRejected(); // the server just accepted this one, so lift any earlier block
+      if (typeof updateSettingsPassStatus === 'function') updateSettingsPassStatus();
       const btn = document.getElementById('pass-btn');
       if (btn) {
         btn.textContent = '🔐 OK';
@@ -721,7 +722,7 @@
         console.error('Boot error:', e);
         const err = document.createElement('div');
         err.style.cssText = 'position:fixed;top:0;left:0;right:0;background:#b91c1c;color:white;padding:10px;z-index:99999;font-size:12px;';
-        err.innerHTML = 'JS Error during boot: ' + e.message + '<br>Buttons may not work. Check browser console (long press page > Inspect). Data may need re-import via Settings once working. Try hard refresh or re-add PWA icon.';
+        err.textContent = 'JS Error during boot: ' + e.message + ' Buttons may not work. Check browser console (long press page > Inspect). Data may need re-import via Settings once working. Try hard refresh or re-add PWA icon.';
         document.body.appendChild(err);
       }
     };

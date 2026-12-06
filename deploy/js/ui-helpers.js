@@ -862,8 +862,9 @@
       } else if (window.confirm(
           'This link wants to point the app at a different API endpoint:\n\n' +
           urlApiBase + '\n\nOnly continue if you trust the source of this link. Use it?')) {
+        // Applies to this page load only. It used to be saved to localStorage as well, but the
+        // line above wipes that key on every load, so the saved copy was never read.
         apiBase = urlApiBase;
-        Store.setItem('brous_api_base', apiBase); // persist for this visitor too
         console.log('[Horror Roki] apiBase overridden from URL param:', apiBase);
       } else {
         console.log('[Horror Roki] User declined ?apiBase override.');
@@ -1552,9 +1553,18 @@
     }
 
     // Returns auth headers silently (no prompt). Use requireAuthHeaders() when a password is mandatory.
+    // btoa() only takes Latin-1 and throws on anything else, so a password with an accent or
+    // emoji broke every request. Encode as UTF-8 bytes first. For plain ASCII passwords the
+    // header is byte-for-byte what it always was.
+    function basicAuthHeader(password) {
+      let bin = '';
+      new TextEncoder().encode('user:' + password).forEach(b => { bin += String.fromCharCode(b); });
+      return 'Basic ' + btoa(bin);
+    }
+
     function getAuthHeaders() {
       if (!apiPassword) return {};
-      return { 'Authorization': 'Basic ' + btoa('user:' + apiPassword) };
+      return { 'Authorization': basicAuthHeader(apiPassword) };
     }
 
     async function apiFetch(path, options = {}) {

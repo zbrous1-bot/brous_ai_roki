@@ -2,8 +2,19 @@
     // Mirrors Streamlit lists + the title-based removal fix (items disappear reliably).
     // Also syncs a bit with legacy watchlist for the old My List accordion.
 
+    // The old "My List" (`watchlist`) used to be a second copy of the queue that sync never
+    // touched. Titles removed from To Watch on another device lingered in it as invisible
+    // exclusions from For You, and it refilled an emptied queue at boot. It is now only a
+    // mirror: To Watch is the single source of truth, and every path that changes it
+    // (saveToWatch here, and the sync / transfer / import paths) re-mirrors.
+    function mirrorLegacyWatchlist() {
+      watchlist = (toWatchList || []).map(x => ({ ...x }));
+      try { Store.setItem('brous_watchlist', JSON.stringify(watchlist)); } catch (_) {}
+    }
+
     function saveToWatch() {
       Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList));
+      mirrorLegacyWatchlist();
       updateLibraryCounts();
       renderToWatch();
       // also refresh legacy quick list if desired
@@ -414,6 +425,7 @@
     }
 
     function addToWatched(item, rating = null) {
+      rating = clampStarRating(rating); // whole 1-5 or null, whatever the caller passed
       const key = `${item.id}:${item._mediaType || 'movie'}`;
       // Snapshot for undo (re-queue if it was only moved from To Watch)
       const prevToWatch = toWatchList.find(w => `${w.id}:${w._mediaType||'movie'}` === key);

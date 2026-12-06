@@ -584,6 +584,20 @@
     }
 
     // Full score with component breakdown (B6). scoreItem() returns the total only.
+    // Serendipity jitter in [-0.5, 0.5): a hash of the title's id mixed with _exploreSalt.
+    // The salt is re-rolled each time the pool is rebuilt (Refresh, page load), so a refresh
+    // gives a different shuffle, while re-ranking the same pool after a rating stays stable.
+    // It used to hash the id alone, so the same titles got the same boost forever and the
+    // "exploration" setting only changed how big that fixed bias was.
+    let _exploreSalt = (Math.random() * 0x7fffffff) | 0;
+    function exploreUnit(id) {
+      let h = ((Number(id) || 0) | 0) ^ _exploreSalt;
+      h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
+      h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
+      h ^= h >>> 16;
+      return ((h >>> 0) % 1000) / 1000 - 0.5;
+    }
+
     function scoreItemDetailed(item, profile, poolStats) {
       const { genreScores, decadeCounts, totalPos, totalDecade, genrePairScores, totalPairPos } = profile;
       const stats = poolStats || computePoolStats(null);
@@ -743,9 +757,7 @@
       }
 
       // Exploration jitter (stronger when exploration slider high — anti-echo uses diversify)
-      const seed = ((item.id || 0) * 2654435761) >>> 0;
-      const unit = ((seed % 1000) / 1000) - 0.5;
-      parts.explore = unit * 2 * recTune.exploration;
+      parts.explore = exploreUnit(item.id) * 2 * recTune.exploration;
 
       const total = Math.max(0.01,
         parts.quality + parts.taste + parts.pairs + parts.decade + parts.gem
@@ -1493,7 +1505,10 @@
       if (_recPoolLoading) return; // prevent double-fire / infinite loop
       _recPoolLoading = true;
       const append = !!options.append;
-      if (!append) recVisibleLimit = REC_VISIBLE_START;
+      if (!append) {
+        recVisibleLimit = REC_VISIBLE_START;
+        _exploreSalt = (Math.random() * 0x7fffffff) | 0; // new pool, new shuffle
+      }
       // A throw here used to leave _recPoolLoading stuck, so every later
       // refresh and Show more returned immediately and the grid stayed empty.
       try { rebuildLikedSubTastes(); }

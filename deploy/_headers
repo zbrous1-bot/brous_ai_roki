@@ -1,0 +1,18 @@
+# Cloudflare Pages response headers for the static site (copied into .pages-dist by
+# `npm run build:pages`). They do not apply to /api/*, which the Worker answers itself.
+#
+# script-src keeps 'unsafe-inline' because the UI is built from HTML strings with inline
+# onclick handlers; that means this CSP does not stop injected inline script. What it does
+# do: no scripts from other sites (so nothing outside this repo can run on a page that keeps
+# the shared password in localStorage), no eval, no framing, no <base>/<object> tricks, and
+# network requests only to this site and the hosts the app uses. Removing the inline handlers
+# would let 'unsafe-inline' go.
+#
+# connect-src allows http: because the Play button talks to the Streaming Engine on
+# http://127.0.0.1:8787 (or a LAN address); browsers already refuse non-loopback http from
+# an https page, so this does not open anything else up.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://image.tmdb.org; connect-src 'self' http: https://horror-roki.pages.dev https://brous-movie-engine.pages.dev https://horror-roki.zbrous1.workers.dev; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()

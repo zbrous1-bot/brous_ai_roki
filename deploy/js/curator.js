@@ -38,6 +38,37 @@
     // The local definition that used to live here was removed to avoid two
     // copies drifting apart.
 
+    // Turns streamed OpenAI-style SSE text into content pieces. Feed it text in whatever
+    // chunks the network delivers; a chunk can end in the middle of a "data: {...}" line, so
+    // the unfinished tail is held back and completed by the next push. Parsing each chunk on
+    // its own silently dropped the split line: missing words, or a mangled SUGGESTED list.
+    function makeSseParser(onDelta) {
+      let pending = '';
+      const handleLine = (rawLine) => {
+        const line = rawLine.replace(/\r$/, '');
+        if (!line.startsWith('data: ')) return;
+        const d = line.slice(6).trim();
+        if (d === '[DONE]') return;
+        try {
+          const j = JSON.parse(d);
+          const delta = j.choices?.[0]?.delta?.content || '';
+          if (delta) onDelta(delta);
+        } catch(_) {}
+      };
+      return {
+        push(text) {
+          pending += text;
+          const lines = pending.split('\n');
+          pending = lines.pop(); // the last piece may be incomplete
+          lines.forEach(handleLine);
+        },
+        end() {
+          if (pending) handleLine(pending);
+          pending = '';
+        },
+      };
+    }
+
     async function sendToCurator() {
       const input = document.getElementById('curator-input');
       if (!input) return;
@@ -109,7 +140,18 @@
 
       // Grounding: extract any titles the user mentioned that we know about
       const knownTitles = [...toWatchList, ...watchedList, ...dislikedList, ...(typeof notInterestedList !== 'undefined' ? notInterestedList : []), ...currentRecPool].map(x => x.title || x.name).filter(Boolean);
-      const mentioned = knownTitles.filter(t => t && text.toLowerCase().includes((t.toLowerCase()).slice(0, Math.min(14, t.length))));
+      // Longer titles match on their first 14 characters so a partial mention still counts.
+      // Short ones ("It", "Us", "Saw") would match inside ordinary words, so they must
+      // appear as a whole word.
+      const lowerText = text.toLowerCase();
+      const mentionedIn = t => {
+        const lt = String(t).toLowerCase();
+        if (lt.length <= 5) {
+          return new RegExp('(^|[^a-z0-9])' + lt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '([^a-z0-9]|$)').test(lowerText);
+        }
+        return lowerText.includes(lt.slice(0, 14));
+      };
+      const mentioned = knownTitles.filter(t => t && mentionedIn(t));
       const grounding = {};
       mentioned.slice(0, 6).forEach(t => {
         const m = [...toWatchList, ...watchedList, ...currentRecPool].find(x => (x.title || x.name) === t);
@@ -168,11 +210,15 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
 
       const fullUser = `${userCtxBlock}\n\n=== USER MESSAGE ===\n${text}`;
 
+      // Last 8 turns for conversation memory, excluding the current one. Only well-formed
+      // user/assistant turns with text go out: an empty reply left by a failed stream, or a
+      // turn imported from a backup with some other role, would make the API reject the call.
+      const priorTurns = sanitizeChatHistory(chatHistory.slice(-8).slice(0, -1));
       const payload = {
-        model: llmConfig.model || 'grok-3-mini',
+        model: llmConfig.model || 'grok-4.3',
         messages: [
           {role: 'system', content: sys},
-          ...chatHistory.slice(-8).slice(0, -1), // last 8 turns for conversation memory (exclude current)
+          ...priorTurns,
           {role: 'user', content: fullUser}
         ],
         max_tokens: llmConfig.max_response_tokens || 2000,
@@ -210,27 +256,23 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
         const box = document.getElementById('curator-messages');
         if (box) { box.appendChild(assistantDiv); box.scrollTop = box.scrollHeight; }
 
+        const sse = makeSseParser(delta => {
+          full += delta;
+          textSpan.textContent = full;
+          if (box) box.scrollTop = box.scrollHeight;
+        });
         while (true) {
           const {done, value} = await reader.read();
           if (done) break;
-          const chunk = dec.decode(value, {stream:true});
-          // parse data: lines
-          const lines = chunk.split('\n');
-          for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              const d = line.slice(6).trim();
-              if (d === '[DONE]') continue;
-              try {
-                const j = JSON.parse(d);
-                const delta = j.choices?.[0]?.delta?.content || '';
-                if (delta) {
-                  full += delta;
-                  textSpan.textContent = full;
-                  if (box) box.scrollTop = box.scrollHeight;
-                }
-              } catch(_) {}
-            }
-          }
+          sse.push(dec.decode(value, {stream:true}));
+        }
+        sse.push(dec.decode());
+        sse.end();
+
+        // A stream that produced no text is a failed call, not an answer to remember.
+        if (!full.trim()) {
+          assistantDiv.remove();
+          throw new Error('The Curator sent back an empty reply. Try again.');
         }
 
         // done: save assistant turn
@@ -255,6 +297,43 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
         }
         if (status) status.textContent = 'Error talking to Curator. Check password + Worker XAI_TOKEN.';
       }
+    }
+
+    // Case/punctuation/(year)-insensitive form of a title, for matching model output
+    // against the library and the rec pool.
+    function curatorNormTitle(s) {
+      return String(s || '').toLowerCase().replace(/\(\d{4}\)/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
+    }
+
+    // Turn a Curator pick into an item the library functions can store: a real TMDB id and the
+    // right media type (a TV id and a movie id can be the same number). Looks in the rec pool
+    // first, then uses the id found when the card was built, then searches TMDB. Returns null
+    // when nothing matches, so callers can tell the person instead of saving a guess.
+    async function curatorItemForPick(p) {
+      const want = p.mediaType === 'tv' ? 'tv' : (p.mediaType === 'movie' ? 'movie' : null);
+      const nt = curatorNormTitle(p.title);
+      const inPool = (currentRecPool || []).find(x => x.title && curatorNormTitle(x.title) === nt
+        && (!want || (x._mediaType || 'movie') === want));
+      if (inPool) return inPool;
+      if (p.id != null) {
+        return { id: p.id, title: p.title, _mediaType: want || 'movie', poster_path: p.poster_path || null,
+                 release_date: p.year || undefined, vote_average: p.vote || undefined, genre_ids: [] };
+      }
+      let results = [];
+      try {
+        const search = await apiFetch(`/api/tmdb/3/search/multi?query=${encodeURIComponent(p.title)}&page=1`);
+        results = ((search && search.results) || []).filter(x => x.media_type === 'movie' || x.media_type === 'tv');
+      } catch (_) { return null; }
+      if (!results.length) return null;
+      const titleOf = x => x.title || x.name || '';
+      const exact = results.filter(x => curatorNormTitle(titleOf(x)) === nt).sort((a, b) => (b.vote_count || 0) - (a.vote_count || 0));
+      const r = exact[0] || results[0];
+      p.id = r.id; p.mediaType = r.media_type; p.poster_path = r.poster_path || null; // remember for the next click
+      return {
+        id: r.id, title: titleOf(r) || p.title, _mediaType: r.media_type, poster_path: r.poster_path || null,
+        release_date: r.release_date || r.first_air_date || undefined, vote_average: r.vote_average,
+        genre_ids: r.genre_ids || [], overview: r.overview || '',
+      };
     }
 
     async function parseAndRenderCuratorExtras(fullText, parentDiv) {
@@ -290,11 +369,10 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
           // title enriches against TMDB cleanly (media type comes from the search).
           titles = titles.map(t => String(t).replace(/\s*\[[^\]]*\]\s*$/, '').trim()).filter(Boolean);
           // Normalize titles for robust matching: case/punctuation/(year)-insensitive
-          const normTitle = s => String(s || '').toLowerCase().replace(/\(\d{4}\)/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
+          const normTitle = curatorNormTitle;
           // Strict filter: never suggest titles already in any list (normalized match)
           const libraryRows = [...(watchedList||[]), ...(toWatchList||[]), ...(dislikedList||[]), ...(typeof notInterestedList !== 'undefined' ? notInterestedList : [])];
           const seenTitles = new Set(libraryRows.map(x => normTitle(x.title || x.name)));
-          const loggedIds = new Set(libraryRows.map(x => String(x && x.id)).filter(id => id && id !== 'undefined'));
           titles = titles.filter(t => t && !seenTitles.has(normTitle(t)));
           if (!titles.length) return;
           // Enrich with posters; prefer an EXACT title match so similarly-named films aren't mixed up
@@ -302,15 +380,18 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
             if (!t || t.length < 2) return null;
             const nt = normTitle(t);
             let poster_path = null;
-            let id = Date.now();
+            // No id until TMDB (or the rec pool) actually identifies the title. A made-up
+            // id would be saved into the library as if it were real. See curatorItemForPick.
+            let id = null;
             let canonical = t;
             let enrichExtra = {};
             // Try local data first (exact normalized title)
             const local = (currentRecPool||[]).find(x => x.title && normTitle(x.title) === nt);
             if (local) {
               poster_path = local.poster_path || null;
-              id = local.id || id;
+              id = local.id != null ? local.id : null;
               canonical = local.title || t;
+              enrichExtra = { year: (local.release_date || '').slice(0, 4), vote: local.vote_average, mediaType: local._mediaType === 'tv' ? 'tv' : 'movie' };
             }
             if (!poster_path) {
               // Live search — pick an exact title match (most-voted) before falling back to top result
@@ -335,8 +416,8 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
             const key = `${item.id}:${item.mediaType || 'movie'}`;
             const nt = normTitle(item.title);
             const nst = normTitle(item.suggestedTitle);
-            // Skip if already in any list (by id OR by normalized canonical/suggested title)
-            if (excluded.has(key) || loggedIds.has(String(item.id)) || seenTitles.has(nt) || seenTitles.has(nst)) return;
+            // Skip if already in any list (by id+type, or by normalized canonical/suggested title)
+            if ((item.id != null && excluded.has(key)) || seenTitles.has(nt) || seenTitles.has(nst)) return;
             // Skip duplicates within this pick set (normalized title)
             if (curatorPicks.some(p => normTitle(p.title) === nt)) return;
             curatorPicks.push(item);
@@ -350,7 +431,10 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
           const arr = JSON.parse(batchMatch[1]);
           if (Array.isArray(arr)) {
             arr.slice(0,6).forEach(b => {
-              if (b.title) curatorPicks.push({title: b.title, type: 'batch', rating: b.suggested_rating, reason: b.reason || ''});
+              if (!b || typeof b.title !== 'string' || !b.title.trim()) return;
+              // The rating is model output: force it to a whole 1-5 so it can't carry markup
+              // into the row below or an out-of-range value into the library.
+              curatorPicks.push({title: b.title.trim().slice(0, 200), type: 'batch', rating: clampStarRating(b.suggested_rating, 4), reason: typeof b.reason === 'string' ? b.reason : ''});
             });
           }
         } catch(e){}
@@ -370,7 +454,7 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
           row.innerHTML = `
             <input type="checkbox" class="accent-red-600" checked data-idx="${i}">
             <span class="flex-1 truncate">${pTitleSafe}</span>
-            <span class="text-[11px] text-amber-400">${p.rating || 4}★</span>
+            <span class="text-[11px] text-amber-400">${clampStarRating(p.rating, 4)}★</span>
             <button class="text-[11px] px-2 py-0.5 rounded-xl bg-emerald-700 text-white" data-apply-batch>Apply</button>
           `;
         } else {
@@ -379,7 +463,7 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
             : `<div class="w-24 h-36 bg-zinc-800 rounded-lg flex-shrink-0 flex items-center justify-center text-2xl text-zinc-500">📽️</div>`;
           const pYear = p.year || '';
           const imdbUrl = `https://www.imdb.com/find/?q=${encodeURIComponent(p.title + (pYear ? ' ' + pYear : ''))}&s=tt&ttype=ft`;
-          const rtHref = rtUrl(p.title, p._mediaType || 'movie');
+          const rtHref = rtUrl(p.title, p.mediaType || 'movie');
           const voteStr = p.vote ? `<span class="text-[11px] text-amber-400/90 font-semibold">${p.vote.toFixed(1)}★</span>` : '';
           const yearStr = pYear ? `<span class="text-[11px] text-zinc-500">${pYear}</span>` : '';
           row.innerHTML = `
@@ -414,23 +498,34 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
 
         // wire (note: after append)
         setTimeout(() => {
+          // Every action needs a real TMDB id and media type. If the pick wasn't matched when
+          // it was built, curatorItemForPick looks it up now; if TMDB still can't place it we
+          // say so rather than saving a made-up entry.
+          const resolvePick = async () => {
+            const found = await curatorItemForPick(p);
+            if (!found) showToast("Couldn't find that title on TMDB", 'error');
+            return found;
+          };
           const addTw = row.querySelector('[data-add-towatch]');
-          if (addTw) addTw.onclick = () => {
-            const found = currentRecPool.find(x => x.title && x.title.toLowerCase() === p.title.toLowerCase()) || {title: p.title, id: p.id || Date.now()+i, poster_path: p.poster_path };
+          if (addTw) addTw.onclick = async () => {
+            const found = await resolvePick();
+            if (!found) return;
             addToToWatch(found);
             row.style.opacity = '0.4';
           };
           const markW = row.querySelector('[data-mark-watched]');
-          if (markW) markW.onclick = () => {
-            const found = currentRecPool.find(x => x.title && x.title.toLowerCase() === p.title.toLowerCase()) || {title: p.title, id: p.id || Date.now()+i, poster_path: p.poster_path };
+          if (markW) markW.onclick = async () => {
+            const found = await resolvePick();
+            if (!found) return;
             openInlineRatingPrompt(row, found, r => {
               addToWatched(found, r);
               row.style.opacity = '0.4';
             }, { hideButtons: Array.from(row.querySelectorAll('button')) });
           };
           const passPick = row.querySelector('[data-pass]');
-          if (passPick) passPick.onclick = () => {
-            const found = currentRecPool.find(x => x.title && x.title.toLowerCase() === p.title.toLowerCase()) || {title: p.title, id: p.id || Date.now()+i, poster_path: p.poster_path, _mediaType: p.mediaType || 'movie' };
+          if (passPick) passPick.onclick = async () => {
+            const found = await resolvePick();
+            if (!found) return;
             if (typeof addToNotInterested === 'function') addToNotInterested(found);
             row.style.opacity = '0.3';
             if (currentRecPool.length) recomputeRecommendations();
@@ -438,10 +533,11 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
           const chk = row.querySelector('input[type="checkbox"]');
           const apply = row.querySelector('[data-apply-batch]');
           if (apply && chk) {
-            apply.onclick = () => {
+            apply.onclick = async () => {
               if (!chk.checked) return;
-              const found = currentRecPool.find(x => x.title && x.title.toLowerCase() === p.title.toLowerCase()) || {title: p.title, id: p.id || Date.now()+i, poster_path: p.poster_path };
-              addToWatched(found, p.rating || 4);
+              const found = await resolvePick();
+              if (!found) return;
+              addToWatched(found, clampStarRating(p.rating, 4));
               row.style.opacity = '0.3';
             };
           }
@@ -474,10 +570,10 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
               if (el) {
                 el.style.cursor = 'pointer';
                 el.title = 'View details';
-                el.onclick = (ev) => {
+                el.onclick = async (ev) => {
                   ev.stopPropagation();
-                  const found = currentRecPool.find(x => x.title && x.title.toLowerCase() === p.title.toLowerCase()) || {title: p.title, id: p.id || Date.now()+i, poster_path: p.poster_path };
-                  openModal(found).catch(()=>{});
+                  const found = await resolvePick();
+                  if (found) openModal(found).catch(()=>{});
                 };
               }
             });
@@ -708,22 +804,38 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
       const importBtn = document.getElementById('settings-import-btn');
       const importFile = document.getElementById('settings-import-file');
       if (importBtn && importFile) importBtn.onclick = () => {
-        if (!importFile.files.length) return;
+        if (!importFile.files.length) { setCloudStatus('Choose a backup file first', '#f87171'); return; }
         const reader = new FileReader();
         reader.onload = ev => {
           const txt = ev.target.result || '';
           try {
             const data = JSON.parse(txt);
+            if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('not a Brous backup file');
+            const counts = [['watched', data.watched], ['to watch', data.to_watch], ['disliked', data.disliked], ['passed', data.not_interested]]
+              .filter(([, l]) => Array.isArray(l) && l.length).map(([label, l]) => `${l.length} ${label}`);
+            // An import replaces the lists it carries and is then saved to the cloud, so a
+            // wrong file would overwrite the real library everywhere. Ask first.
+            if (!confirm(`Replace this library with the backup${counts.length ? ' (' + counts.join(', ') + ')' : ''}?\n\nTitles that are not in the file will be removed, and the result is saved to the cloud.`)) {
+              setCloudStatus('Import cancelled', '#a1a1aa');
+              return;
+            }
             if (data.watched) { watchedList = sanitizeLibraryList(data.watched); Store.setItem('horror_roki_watched', JSON.stringify(watchedList)); }
             if (data.to_watch) { toWatchList = sanitizeLibraryList(data.to_watch); Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList)); }
             if (data.disliked) { dislikedList = sanitizeLibraryList(data.disliked); Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList)); }
             if (data.not_interested) { notInterestedList = sanitizeLibraryList(data.not_interested); Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList)); }
-            if (data.chat_history) { chatHistory = data.chat_history; Store.setItem('horror_roki_chat', JSON.stringify(chatHistory)); }
-            if (data.llm_config) { llmConfig = data.llm_config; Store.setItem('horror_roki_llm', JSON.stringify(llmConfig)); }
+            if (data.chat_history) { chatHistory = sanitizeChatHistory(data.chat_history); Store.setItem('horror_roki_chat', JSON.stringify(chatHistory)); }
+            if (data.llm_config && typeof data.llm_config === 'object' && !Array.isArray(data.llm_config)) {
+              llmConfig = { ...llmConfig, ...data.llm_config };
+              Store.setItem('horror_roki_llm', JSON.stringify(llmConfig));
+            }
+            watchedIds = new Set([...toWatchList,...watchedList,...dislikedList,...notInterestedList].map(w=>`${w.id}:${w._mediaType||'movie'}`));
+            if (typeof invalidateTasteCache === 'function') invalidateTasteCache();
             updateAllLibraryRenders();
             if (typeof renderCuratorMessages === 'function') renderCuratorMessages();
             if (typeof updateColdStartUI === 'function') updateColdStartUI();
             if (typeof recomputeRecommendations === 'function') recomputeRecommendations();
+            // Without this the next page load pulls the cloud copy straight back over the import.
+            pushToServer();
             modal.classList.add('hidden');
             setCloudStatus('Import loaded', '#4ade80');
           } catch(e) { setCloudStatus('Import failed: ' + e.message, '#f87171'); }

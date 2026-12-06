@@ -118,14 +118,27 @@ async function playViaQueue(payload) {
 }
 
 async function playDirect(base, payload) {
-  const res = await fetch(base + "/api/play-title", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || "Could not start it");
-  return data.message || "Started";
+  // Starting a title can take a while (the engine drives the Roku), but a hung engine
+  // must not leave the button stuck on "Starting…" forever. An abort is not a TypeError,
+  // so playOnRoku reports it rather than also queueing the title a second time.
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30000);
+  try {
+    const res = await fetch(base + "/api/play-title", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Could not start it");
+    return data.message || "Started";
+  } catch (err) {
+    if (err && err.name === "AbortError") throw new Error("The Streaming Engine did not answer in time");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function playOnRoku(item, button) {

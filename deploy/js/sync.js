@@ -70,32 +70,49 @@
     // from "I deliberately removed/moved this item locally and the server just
     // hasn't heard about it yet" — without it, a plain union merge resurrects any
     // local removal that loses a write race (e.g. a 409 conflict mid-delete).
-    let _syncBaseline = null; // { watched, to_watch, disliked, not_interested } — each a Set of "id:mediaType" keys
+    // { watched, to_watch, disliked, not_interested } — each a Map of "id:mediaType" -> a
+    // fingerprint of the item as it was at that sync. Keys say what existed; fingerprints say
+    // whether this device has edited an item since.
+    let _syncBaseline = null;
     function _itemKey(w) { return `${w.id}:${w._mediaType || 'movie'}`; }
+    function _itemSig(w) { try { return JSON.stringify(w); } catch (_) { return ''; } }
     function _captureSyncBaseline() {
+      const snap = list => new Map((list || []).map(w => [_itemKey(w), _itemSig(w)]));
       _syncBaseline = {
-        watched: new Set((watchedList || []).map(_itemKey)),
-        to_watch: new Set((toWatchList || []).map(_itemKey)),
-        disliked: new Set((dislikedList || []).map(_itemKey)),
-        not_interested: new Set((notInterestedList || []).map(_itemKey))
+        watched: snap(watchedList),
+        to_watch: snap(toWatchList),
+        disliked: snap(dislikedList),
+        not_interested: snap(notInterestedList)
       };
     }
 
-    // Union-merge two item lists by id+mediaType, preferring the local copy on
-    // overlap (local edits like rating/notes are assumed more recent than whatever
-    // the server has, since this merge only runs right after a losing race).
-    // baselineKeys (optional): keys present the last time local matched the server —
-    // a server-only item whose key is in baselineKeys was deliberately removed
-    // locally since then, so it's excluded instead of resurrected.
-    function _mergeItemLists(localList, serverList, baselineKeys) {
-      const key = _itemKey;
-      const localKeys = new Set((localList || []).map(key));
-      const merged = new Map((localList || []).map(w => [key(w), w]));
-      for (const item of (serverList || [])) {
-        const k = key(item);
-        if (localKeys.has(k)) continue; // local already has it and wins on conflict
-        if (baselineKeys && baselineKeys.has(k)) continue; // deliberately removed locally — don't resurrect
-        merged.set(k, item);
+    // Three-way merge of one list by id+mediaType: what this device has now (local), what
+    // the server has now (server), and what both agreed on at the last sync (baseline).
+    // Without the baseline a merge cannot tell "added here" from "deleted elsewhere", which
+    // is how a plain union brought back titles removed on another device.
+    //   both sides have it   -> an item this device left alone takes the server's copy (so a
+    //                           rating changed elsewhere isn't undone); an item this device
+    //                           edited keeps the local copy
+    //   only local has it    -> synced before and untouched: deleted elsewhere, drop it;
+    //                           otherwise it is new or edited here, keep it
+    //   only server has it   -> in the baseline: deleted here, don't resurrect it;
+    //                           otherwise it is new from another device, keep it
+    // With no baseline (nothing synced yet this session) it degrades to a union.
+    function _mergeItemLists(localList, serverList, baseline) {
+      const local = new Map((localList || []).map(w => [_itemKey(w), w]));
+      const server = new Map((serverList || []).map(w => [_itemKey(w), w]));
+      const merged = new Map();
+      for (const [k, l] of local) {
+        const s = server.get(k);
+        const baseSig = baseline ? baseline.get(k) : undefined;
+        const untouchedHere = baseSig !== undefined && _itemSig(l) === baseSig;
+        if (s) merged.set(k, untouchedHere ? s : l);
+        else if (!untouchedHere) merged.set(k, l);
+      }
+      for (const [k, s] of server) {
+        if (local.has(k)) continue;
+        if (baseline && baseline.has(k)) continue;
+        merged.set(k, s);
       }
       return Array.from(merged.values());
     }
@@ -144,6 +161,7 @@
                 Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList));
                 Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList));
                 watchedIds = new Set([...toWatchList,...watchedList,...dislikedList,...notInterestedList].map(w=>`${w.id}:${w._mediaType||'movie'}`));
+                mirrorLegacyWatchlist();
                 if (serverData.synced_at) _lastServerSyncedAt = serverData.synced_at;
                 updateAllLibraryRenders(); renderPersonalStats();
               }
@@ -210,9 +228,10 @@
         if (Array.isArray(serverData.to_watch)) { toWatchList = sanitizeLibraryList(serverData.to_watch); Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList)); changed = true; }
         if (Array.isArray(serverData.disliked)) { dislikedList = sanitizeLibraryList(serverData.disliked); Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList)); changed = true; }
         if (Array.isArray(serverData.not_interested)) { notInterestedList = sanitizeLibraryList(serverData.not_interested); Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList)); changed = true; }
-        if (Array.isArray(serverData.chat_history) && serverData.chat_history.length > 0) { chatHistory = serverData.chat_history; Store.setItem('horror_roki_chat', JSON.stringify(chatHistory)); changed = true; }
+        if (Array.isArray(serverData.chat_history) && serverData.chat_history.length > 0) { chatHistory = sanitizeChatHistory(serverData.chat_history); Store.setItem('horror_roki_chat', JSON.stringify(chatHistory)); changed = true; }
         if (changed) {
           watchedIds = new Set([...toWatchList,...watchedList,...dislikedList,...notInterestedList].map(w=>`${w.id}:${w._mediaType||'movie'}`));
+          mirrorLegacyWatchlist();
           updateAllLibraryRenders(); renderPersonalStats();
           if (typeof updateHomeSnapshot === 'function') updateHomeSnapshot();
           try { renderCuratorMessages(); } catch(e){}
@@ -255,20 +274,28 @@
         // always overwriting them — pushToServer's own 409 handling is a backstop
         // for the rare race where another device saves in between these two calls.
         const before = { watchedList: [...watchedList], toWatchList: [...toWatchList], dislikedList: [...dislikedList], notInterestedList: [...notInterestedList] };
+        // The state both sides agreed on at the last sync. syncFromServer overwrites
+        // _syncBaseline with the freshly pulled copy, so take it before pulling.
+        const baseline = _syncBaseline;
         const result = await syncFromServer();
         if (!result) {
           // syncFromServer returned null — KV not bound or Worker not configured
           setSyncLabel('No KV — use Transfer ↑', '#f87171');
           setTimeout(() => setSyncLabel('Sync', '#a1a1aa'), 4000);
         } else {
-          // Merge back in any local-only items the pull would otherwise have dropped
-          // (e.g. something added in the brief window before this sync ran). Baseline
-          // keeps this from resurrecting something deliberately removed in that window.
-          watchedList = _mergeItemLists(before.watchedList, watchedList, _syncBaseline?.watched);
-          toWatchList = _mergeItemLists(before.toWatchList, toWatchList, _syncBaseline?.to_watch);
-          dislikedList = _mergeItemLists(before.dislikedList, dislikedList, _syncBaseline?.disliked);
-          notInterestedList = _mergeItemLists(before.notInterestedList, notInterestedList, _syncBaseline?.not_interested);
+          // The pull replaced the lists with the server's copy. Three-way merge this
+          // device's pre-pull lists back in: its own additions and edits survive, titles
+          // deleted on another device stay deleted, and titles deleted here aren't resurrected.
+          watchedList = _mergeItemLists(before.watchedList, watchedList, baseline?.watched);
+          toWatchList = _mergeItemLists(before.toWatchList, toWatchList, baseline?.to_watch);
+          dislikedList = _mergeItemLists(before.dislikedList, dislikedList, baseline?.disliked);
+          notInterestedList = _mergeItemLists(before.notInterestedList, notInterestedList, baseline?.not_interested);
+          Store.setItem('horror_roki_watched', JSON.stringify(watchedList));
+          Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList));
+          Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList));
+          Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList));
           watchedIds = new Set([...toWatchList,...watchedList,...dislikedList,...notInterestedList].map(w=>`${w.id}:${w._mediaType||'movie'}`));
+          mirrorLegacyWatchlist();
           updateAllLibraryRenders(); renderPersonalStats();
           await pushToServer(true);
         }
@@ -800,7 +827,8 @@
         const posterImg = item.poster_path
           ? `<img src="https://image.tmdb.org/t/p/w342${item.poster_path}" loading="lazy" alt="${itemTitleSafe} poster" style="width:100%;height:100%;object-fit:cover;display:block;">`
           : `🎬`;
-        const stars = item.rating ? `<span class="library-rating text-[10px]">${'★'.repeat(item.rating)}${'☆'.repeat(5-item.rating)}</span>` : '';
+        const starCount = clampStarRating(item.rating); // never let a bad stored value throw in repeat()
+        const stars = starCount ? `<span class="library-rating text-[10px]">${'★'.repeat(starCount)}${'☆'.repeat(5 - starCount)}</span>` : '';
         html += `<div class="library-item library-item-v2 library-card" data-id="${item.id}" data-media-type="${item._mediaType || 'movie'}">
           <div class="lib-poster">${posterImg}</div>
           <div class="lib-body flex-1">

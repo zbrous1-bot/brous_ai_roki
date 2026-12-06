@@ -225,12 +225,17 @@ function parseLetterboxdCsv(text) {
     if (!name) continue;
     let year = yearIdx >= 0 ? parseInt(cols[yearIdx], 10) : NaN;
     if (!Number.isFinite(year)) year = null;
-    // Letterboxd ratings are often 0.5–5 stars
+    // Letterboxd ratings are often 0.5–5 stars. A row with no rating (watched.csv has no
+    // rating column at all) means "seen, not rated", so it stays unrated. It used to become
+    // 3 stars, which the engine reads as a miss: importing a plain watch history taught it to
+    // avoid the genres and directors you actually watch.
     let rating = ratingIdx >= 0 ? parseFloat(cols[ratingIdx]) : NaN;
-    if (!Number.isFinite(rating) || rating <= 0) rating = 3;
-    if (rating > 5) rating = 5;
-    // Round half-stars to nearest int for our 1–5 scale
-    rating = Math.max(1, Math.min(5, Math.round(rating)));
+    if (Number.isFinite(rating) && rating > 0) {
+      // Round half-stars to nearest int for our 1–5 scale
+      rating = Math.max(1, Math.min(5, Math.round(Math.min(rating, 5))));
+    } else {
+      rating = null;
+    }
     rows.push({ name, year, rating });
   }
   return rows;
@@ -273,7 +278,7 @@ async function importLetterboxdFile(file, statusEl) {
   // Cap for UI responsiveness / TMDB rate limits
   const MAX = 250;
   const batch = rows.slice(0, MAX);
-  let added = 0, skipped = 0, failed = 0;
+  let added = 0, rated = 0, skipped = 0, failed = 0;
   const genreHits = Object.create(null);
   const t0 = Date.now();
 
@@ -299,6 +304,7 @@ async function importLetterboxdFile(file, statusEl) {
       }, row.rating);
       (m.genre_ids || []).forEach(g => { genreHits[g] = (genreHits[g] || 0) + 1; });
       added++;
+      if (row.rating) rated++;
     } catch (_) { failed++; }
   }
 
@@ -320,14 +326,13 @@ async function importLetterboxdFile(file, statusEl) {
     '#4ade80'
   );
   try {
-    showToast(`Letterboxd: +${added} rated${learned ? ' · taste updated' : ''}`, 'success');
+    const unrated = added - rated;
+    showToast(`Letterboxd: +${added} added${unrated ? ` (${unrated} unrated)` : ''}${learned ? ' · taste updated' : ''}`, 'success');
   } catch (_) {}
   if (typeof refreshProductChrome === 'function') refreshProductChrome();
-  if (typeof recomputeRecommendations === 'function') recomputeRecommendations();
   try { Store.removeItem(COLD_START_DISMISS_KEY); } catch (_) {}
   updateColdStartUI();
   if (typeof recomputeRecommendations === 'function') recomputeRecommendations();
-  if (typeof showToast === 'function') showToast(`Letterboxd: +${added} watched`);
 }
 
 function wireLetterboxdImport() {

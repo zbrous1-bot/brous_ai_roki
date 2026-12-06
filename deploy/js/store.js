@@ -41,7 +41,7 @@
       if (isCrossOriginNoise || window.__appInitialized) return;
       var banner = document.createElement('div');
       banner.style.cssText = 'position:fixed;top:0;left:0;right:0;background:#b91c1c;color:#fff;padding:10px 15px;z-index:999999;font-size:13px;font-family:monospace;';
-      banner.innerHTML = 'JS ERROR: ' + (e.message || e) + ' (see browser Console F12 for details). App may not have initialized.';
+      banner.textContent = 'JS ERROR: ' + (e.message || e) + ' (see browser Console F12 for details). App may not have initialized.';
       if (document.body) document.body.insertBefore(banner, document.body.firstChild);
       else document.addEventListener('DOMContentLoaded', function() { document.body.insertBefore(banner, document.body.firstChild); });
     });
@@ -222,6 +222,27 @@
     }
 
 
+    // ===================== clampStarRating / sanitizeChatHistory (canonical, global) =====================
+    // A star rating is a whole number 1-5 or nothing. Ratings arrive from places that can
+    // hand back anything (the Curator's JSON, a backup file, a transfer link, the cloud
+    // copy), and an out-of-range value breaks rendering ('☆'.repeat(5 - 7) throws) and
+    // skews the taste math, so every entry point funnels through here.
+    window.clampStarRating = function clampStarRating(value, fallback = null) {
+      if (value == null || value === '') return fallback;
+      const n = Math.round(Number(value));
+      return Number.isFinite(n) && n >= 1 && n <= 5 ? n : fallback;
+    };
+
+    // Chat turns from a backup or the cloud go straight into the LLM request, so keep only
+    // well-formed user/assistant turns with real text. Anything else (a 'system' turn, an
+    // empty reply left by a failed stream) is dropped.
+    window.sanitizeChatHistory = function sanitizeChatHistory(list) {
+      if (!Array.isArray(list)) return [];
+      return list
+        .filter(t => t && (t.role === 'user' || t.role === 'assistant') && typeof t.content === 'string' && t.content.trim())
+        .map(t => ({ role: t.role, content: t.content }));
+    };
+
     // ===================== sanitizeLibraryList (canonical, global) =====================
     // Library items come from places we don't fully control — a backup file, a transfer
     // link, the cloud copy. Several renderers drop item.id, _mediaType and poster_path
@@ -246,6 +267,8 @@
           const r = Number(item._rating);
           item._rating = Number.isFinite(r) ? Math.max(0, Math.min(5, r)) : 0;
         }
+        // `rating` is the field the app actually reads and writes (_rating above is legacy).
+        if (item.rating != null) item.rating = clampStarRating(item.rating);
         out.push(item);
       }
       return out;

@@ -173,7 +173,7 @@ function isCloseNameMatch(query, name) {
         if (myGen !== _searchGen) return;
 
         if (searchData.success === false) {
-          container.innerHTML = `<div class="text-center py-6 text-red-400">TMDB error: ${searchData.status_message}</div>`;
+          container.innerHTML = `<div class="text-center py-6 text-red-400">TMDB error: ${escapeHtml(searchData.status_message)}</div>`;
           return;
         }
 
