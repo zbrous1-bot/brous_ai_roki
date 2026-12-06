@@ -25,6 +25,9 @@ const ALLOWED_ORIGINS = [
   'http://127.0.0.1:8788',
 ];
 
+// How old the data-sync backup must be before an ordinary save replaces it (see POST /api/data).
+const BACKUP_MIN_INTERVAL_MS = 30 * 60 * 1000;
+
 function corsHeaders(request) {
   const origin = request.headers.get('Origin') || '';
   const allowOrigin = ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0];
@@ -56,7 +59,15 @@ export default {
 
     // === 2. Generic TMDB Proxy ===
     if (pathname.startsWith('/api/tmdb/')) {
+      // This route is open (no password) and spends the TMDB token, so it only does what
+      // the app needs: GET requests to the v3 API. No writes, no other API versions.
+      if (request.method !== 'GET') {
+        return jsonError('Method not allowed (the TMDB proxy is GET only)', 405, request);
+      }
       const tmdbPath = pathname.replace('/api/tmdb', ''); // e.g. /3/discover/movie?...
+      if (!/^\/3\/[A-Za-z0-9_\/-]+$/.test(tmdbPath)) {
+        return jsonError('Path not allowed (expected /api/tmdb/3/...)', 400, request);
+      }
       const tmdbUrl = new URL(`https://api.themoviedb.org${tmdbPath}${url.search}`);
 
       const headers = {
@@ -107,9 +118,8 @@ export default {
       // "Failed to fetch" and which hangs the client UI.
       async function fetchTmdb() {
         const resp = await fetch(tmdbUrl.toString(), {
-          method: request.method,
+          method: 'GET',
           headers,
-          body: request.body,
           cf: cacheTtl > 0 ? { cacheTtl, cacheEverything: true } : { cacheTtl: 0 },
         });
         const text = await resp.text();
@@ -232,25 +242,34 @@ export default {
         return jsonError('Invalid JSON in request body', 400, request);
       }
 
-      // Never trust/forward any key from client
-      delete body.api_key;
-      delete body.key;
-      delete body.openai_api_key;
+      // Rebuild the request from known fields instead of forwarding whatever arrived: the
+      // caller picks the prompt, not the model family, the token budget, or extras like
+      // `n` or tools that would multiply cost. Client-supplied keys are dropped with the rest.
+      const checked = sanitizeLlmBody(body);
+      if (checked.error) return jsonError(checked.error, 400, request);
+      const llmBody = checked.value;
 
       // Default to xAI endpoint (supports other OpenAI-compat if you extend worker with more secrets + routing)
       const llmUrl = 'https://api.x.ai/v1/chat/completions';
 
-      const llmResponse = await fetch(llmUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${env.XAI_TOKEN}`,
-        },
-        body: JSON.stringify(body),
-      });
+      // A failure here must come back as JSON WITH CORS headers. An uncaught throw produces a
+      // bare 500 the browser reports as "Failed to fetch", which hides the real reason.
+      let llmResponse;
+      try {
+        llmResponse = await fetch(llmUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${env.XAI_TOKEN}`,
+          },
+          body: JSON.stringify(llmBody),
+        });
+      } catch (err) {
+        return jsonError('LLM upstream unreachable: ' + (err && err.message || 'unknown'), 502, request);
+      }
 
       const contentType = llmResponse.headers.get('content-type') || '';
-      if (contentType.includes('text/event-stream') || (body && body.stream)) {
+      if (llmResponse.ok && contentType.includes('text/event-stream')) {
         // Pipe streaming response for real-time tokens in chat
         return new Response(llmResponse.body, {
           status: llmResponse.status,
@@ -263,11 +282,19 @@ export default {
         });
       }
 
-      const data = await llmResponse.json();
+      // Everything else (a normal completion, or an upstream error even when streaming was
+      // asked for) is JSON. Read it as text first so a non-JSON body becomes a clean 502.
+      const upstreamText = await llmResponse.text().catch(() => '');
+      let data;
+      try { data = JSON.parse(upstreamText); }
+      catch (_) {
+        return jsonError('LLM upstream returned a non-JSON response (status ' + llmResponse.status + ')', 502, request);
+      }
       return new Response(JSON.stringify(data), {
         status: llmResponse.status,
         headers: {
           'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
           ...CORS_HEADERS,
         },
       });
@@ -323,8 +350,9 @@ export default {
         return jsonResponse({ exists: true, saved_at: meta.saved_at, count: meta.count }, 200, request);
       }
 
-      // GET /api/data/backup — recover the previous snapshot (the version that existed
-      // right before the most recent save). Manual disaster-recovery escape hatch.
+      // GET /api/data/backup — recover an earlier snapshot: the library as it stood just
+      // before the last forced overwrite, or before the first save more than
+      // BACKUP_MIN_INTERVAL_MS after the previous snapshot. Manual disaster-recovery escape hatch.
       if (pathname === '/api/data/backup') {
         if (request.method !== 'GET') {
           return jsonError('Method not allowed (use GET)', 405, request);
@@ -377,11 +405,21 @@ export default {
         }
 
         // Snapshot the current value as a backup before overwriting, so a bad/partial
-        // push is always recoverable. Best-effort — never blocks the save.
+        // push is recoverable. Best-effort — never blocks the save.
+        //
+        // The snapshot is only refreshed when the last one is at least BACKUP_MIN_INTERVAL_MS
+        // old, or when this save is a forced overwrite (the riskiest kind, so it always gets
+        // its own snapshot). Refreshing on every save meant a bad push followed by one more
+        // ordinary save replaced the good backup with the bad data. It also saves KV writes.
         try {
-          const previous = await env.DATA_KV.get(DATA_KEY);
-          if (previous) {
-            await env.DATA_KV.put(DATA_KEY + '_backup', previous);
+          const backupMeta = await env.DATA_KV.get(DATA_KEY + '_backup_meta', { type: 'json' });
+          const due = force || !backupMeta || !backupMeta.at || (Date.now() - backupMeta.at) >= BACKUP_MIN_INTERVAL_MS;
+          if (due) {
+            const previous = await env.DATA_KV.get(DATA_KEY);
+            if (previous) {
+              await env.DATA_KV.put(DATA_KEY + '_backup', previous);
+              await env.DATA_KV.put(DATA_KEY + '_backup_meta', JSON.stringify({ at: Date.now() }));
+            }
           }
         } catch (e) {
           // Backup failure should never block a save.
@@ -440,6 +478,48 @@ export default {
 
 // ===================== Helpers =====================
 
+// Limits for what /api/llm will forward to xAI.
+const LLM_DEFAULT_MODEL = 'grok-4.3';
+const LLM_DEFAULT_MAX_TOKENS = 2000;
+const LLM_MAX_TOKENS = 4000;
+const LLM_MAX_MESSAGES = 40;
+const LLM_MAX_CHARS = 120000;
+
+// Returns { value } with a clean chat.completions body, or { error } explaining why not.
+function sanitizeLlmBody(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: 'Request body must be a JSON object' };
+  const list = body.messages;
+  if (!Array.isArray(list) || !list.length) return { error: 'messages must be a non-empty array' };
+  if (list.length > LLM_MAX_MESSAGES) return { error: 'Too many messages (max ' + LLM_MAX_MESSAGES + ')' };
+  let chars = 0;
+  const messages = [];
+  for (const m of list) {
+    if (!m || typeof m.content !== 'string' || !['system', 'user', 'assistant'].includes(m.role)) {
+      return { error: 'Each message needs a role (system, user or assistant) and string content' };
+    }
+    chars += m.content.length;
+    messages.push({ role: m.role, content: m.content });
+  }
+  if (chars > LLM_MAX_CHARS) return { error: 'Conversation is too long' };
+
+  let model = LLM_DEFAULT_MODEL;
+  if (body.model != null) {
+    if (typeof body.model !== 'string' || !/^grok[a-z0-9._-]{0,60}$/i.test(body.model)) {
+      return { error: 'model must be a Grok model name, for example ' + LLM_DEFAULT_MODEL };
+    }
+    model = body.model;
+  }
+  const requested = Number(body.max_tokens);
+  const value = {
+    model,
+    messages,
+    max_tokens: Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), LLM_MAX_TOKENS) : LLM_DEFAULT_MAX_TOKENS,
+  };
+  if (typeof body.temperature === 'number' && body.temperature >= 0 && body.temperature <= 2) value.temperature = body.temperature;
+  if (body.stream === true) value.stream = true;
+  return { value };
+}
+
 // Hashes both sides with SHA-256 before comparing so neither the password length
 // nor a byte-by-byte early exit can leak timing information to a network attacker.
 async function timingSafeEqual(a, b) {
@@ -464,13 +544,21 @@ async function isAuthenticated(request, env) {
   }
 
   try {
-    const base64Credentials = authHeader.split(' ')[1];
-    const credentials = atob(base64Credentials);
-    // Only the first colon separates user from password; the password itself may contain ':'.
-    const sep = credentials.indexOf(':');
-    const password = sep < 0 ? '' : credentials.slice(sep + 1);
+    const raw = atob(authHeader.slice(6).trim()); // one char per byte
+    // Browsers send UTF-8 bytes; simple clients (Python requests, curl -u) send Latin-1.
+    // The two only differ for non-ASCII passwords, so accept a match under either reading.
+    const readings = [raw];
+    try {
+      readings.push(new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(raw, c => c.charCodeAt(0))));
+    } catch (_) { /* not valid UTF-8; the Latin-1 reading above still applies */ }
 
-    return await timingSafeEqual(password || '', env.PASSWORD);
+    for (const credentials of readings) {
+      // Only the first colon separates user from password; the password itself may contain ':'.
+      const sep = credentials.indexOf(':');
+      const password = sep < 0 ? '' : credentials.slice(sep + 1);
+      if (await timingSafeEqual(password, env.PASSWORD)) return true;
+    }
+    return false;
   } catch (err) {
     return false;
   }

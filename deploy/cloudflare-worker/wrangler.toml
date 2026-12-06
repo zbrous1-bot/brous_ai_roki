@@ -8,8 +8,10 @@ id = "dc0743eee387436f85af1aa92561fdda"
 
 # IMDb ratings, loaded in bulk by scripts/load-imdb-ratings.js. Backs /api/ratings,
 # which the rec engine batch-queries to score titles on IMDb's vote counts instead of
-# TMDB's much thinner ones. Read-only from the Worker's side — nothing writes here
-# except the loader script.
+# TMDB's much thinner ones. The imdb_ratings table is read-only from the Worker's side
+# (only the loader writes it). The same database also holds the Play queue tables
+# (play_jobs, play_meta), which the Worker creates and writes itself; the loader only
+# touches imdb_ratings and imdb_ratings_new, so a reload leaves them alone.
 [[d1_databases]]
 binding = "RATINGS_DB"
 database_name = "brous-ratings"

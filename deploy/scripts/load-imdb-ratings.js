@@ -67,10 +67,15 @@ function buildSql(tsv, outPath) {
   // Rebuild the table from scratch rather than upserting into the existing one. The
   // dump is a full snapshot, not a delta, so a fresh table is both simpler and
   // self-healing — a row IMDb has since removed disappears instead of lingering
-  // forever. DROP + CREATE + INSERT runs inside wrangler's import as one file.
+  // forever.
+  //
+  // The new rows go into a side table, and only the last two statements touch the live
+  // one (drop, then rename). The import runs for minutes and is not transactional, so
+  // building in place meant a failure partway left imdb_ratings empty or half-loaded and
+  // the rec engine scoring on nothing. Now a failed run leaves the old table untouched.
   const out = fs.createWriteStream(outPath);
-  out.write('DROP TABLE IF EXISTS imdb_ratings;\n');
-  out.write('CREATE TABLE imdb_ratings (tconst TEXT PRIMARY KEY, rating REAL NOT NULL, votes INTEGER NOT NULL);\n');
+  out.write('DROP TABLE IF EXISTS imdb_ratings_new;\n');
+  out.write('CREATE TABLE imdb_ratings_new (tconst TEXT PRIMARY KEY, rating REAL NOT NULL, votes INTEGER NOT NULL);\n');
 
   let kept = 0;
   let skipped = 0;
@@ -78,7 +83,7 @@ function buildSql(tsv, outPath) {
 
   const flush = () => {
     if (!batch.length) return;
-    out.write(`INSERT INTO imdb_ratings (tconst,rating,votes) VALUES ${batch.join(',')};\n`);
+    out.write(`INSERT INTO imdb_ratings_new (tconst,rating,votes) VALUES ${batch.join(',')};\n`);
     batch = [];
   };
 
@@ -110,6 +115,8 @@ function buildSql(tsv, outPath) {
     if (batch.length >= ROWS_PER_INSERT) flush();
   }
   flush();
+  out.write('DROP TABLE IF EXISTS imdb_ratings;\n');
+  out.write('ALTER TABLE imdb_ratings_new RENAME TO imdb_ratings;\n');
   out.end();
 
   return new Promise((resolve, reject) => {
@@ -142,7 +149,12 @@ async function main() {
   log('done');
 }
 
-main().catch(err => {
-  process.stderr.write(`[load-imdb-ratings] FAILED: ${err.message}\n`);
-  process.exit(1);
-});
+// Only run when invoked directly, so tests can require() buildSql without downloading anything.
+if (require.main === module) {
+  main().catch(err => {
+    process.stderr.write(`[load-imdb-ratings] FAILED: ${err.message}\n`);
+    process.exit(1);
+  });
+}
+
+module.exports = { buildSql };
