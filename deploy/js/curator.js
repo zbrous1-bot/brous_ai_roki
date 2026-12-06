@@ -186,11 +186,13 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
           const base = apiBase.replace(/\/+$/, '');
           llmUrl = base + '/api/llm';
         }
+        if (passwordBlocked()) throw new Error('Password missing or rejected. Set it in Settings → Advanced.');
         const res = await fetch(llmUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
           body: JSON.stringify(payload)
         });
+        if (res.status === 401) markPasswordRejected();
         console.log('[Horror Roki] Curator LLM call to:', llmUrl);
         if (!res.ok) throw new Error('LLM proxy error ' + res.status + ' (check XAI_TOKEN in Worker + password)');
 

@@ -66,6 +66,13 @@ async function findStreamEngine() {
 // Calls to this site's own /api (Worker) with the shared password. Deliberately not
 // apiFetch(): that wipes the saved password on any 401, which a Play check shouldn't do.
 async function playApi(path, options = {}) {
+  // Don't hit the Worker with a password it already refused (or none at all): every miss
+  // counts toward a per-IP lockout that would also cut off the Mac polling the queue.
+  if (typeof passwordBlocked === "function" && passwordBlocked()) {
+    const err = new Error("Enter your password in Settings to use Play");
+    err.status = 401;
+    throw err;
+  }
   const base = (typeof apiBase === "string" ? apiBase : "").replace(/\/+$/, "");
   const headers = typeof getAuthHeaders === "function" ? { ...getAuthHeaders() } : {};
   if (options.body) headers["Content-Type"] = "application/json";
@@ -79,6 +86,7 @@ async function playApi(path, options = {}) {
       signal: ctrl.signal,
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && typeof markPasswordRejected === "function") markPasswordRejected();
     if (!res.ok) {
       const err = new Error(res.status === 401
         ? "Enter your password in Settings to use Play"

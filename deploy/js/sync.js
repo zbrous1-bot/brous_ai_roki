@@ -23,9 +23,17 @@
     }
 
     async function _dataFetch(path, options = {}) {
+      // No password, or one the server already rejected: the call can only fail, and each
+      // failure counts toward the per-IP lockout (see passwordBlocked in ui-helpers.js).
+      if (passwordBlocked()) {
+        const err = new Error('Sync error 401');
+        err.status = 401;
+        throw err;
+      }
       const fetchOptions = { method: options.method || 'GET', headers: { 'Content-Type': 'application/json', ...getAuthHeaders() } };
       if (options.body) fetchOptions.body = typeof options.body === 'string' ? options.body : JSON.stringify(options.body);
       const res = await fetch(SYNC_URL + _withProfile(path, options.profile), fetchOptions);
+      if (res.status === 401) markPasswordRejected();
       if (!res.ok && res.status !== 404) {
         const err = new Error('Sync error ' + res.status);
         err.status = res.status;
@@ -143,10 +151,10 @@
               console.warn('[Brous] Merge pull failed:', mergeErr.message);
             }
             // Retry as a FORCE write. We've just pulled + union-merged the server's copy
-            // into our lists, so nothing is lost — but the plain retry kept 409'ing because
-            // the GET payload's synced_at doesn't equal the server's authoritative saved_at
-            // (the value the conflict guard checks), so base_synced_at never matched. Forcing
-            // the reconciled write resolves the conflict cleanly instead of dead-ending.
+            // into our lists, so nothing is lost. Forcing keeps a second race (or a briefly
+            // stale KV read) from leaving unsaved local edits stuck behind a "Conflict" label.
+            // The GET above now returns the server's own saved_at as synced_at, so the normal
+            // push after any pull no longer 409s; this path is only for a real concurrent write.
             await doPush(true, true);
             return;
           }

@@ -335,7 +335,16 @@ export default {
       }
 
       if (request.method === 'GET') {
-        const data = await env.DATA_KV.get(DATA_KEY, { type: 'json' }) || {};
+        const [stored, meta] = await Promise.all([
+          env.DATA_KV.get(DATA_KEY, { type: 'json' }),
+          env.DATA_KV.get(DATA_KEY + '_meta', { type: 'json' }),
+        ]);
+        const data = (stored && typeof stored === 'object' && !Array.isArray(stored)) ? stored : {};
+        // The stale-write guard below compares the client's base_synced_at to the server's
+        // own saved_at. The synced_at stored inside the payload is the WRITER's clock, so it
+        // never matches. Hand back the server's value under the same name the client already
+        // reads, which also fixes data saved before this change.
+        if (meta && meta.saved_at) data.synced_at = meta.saved_at;
         return jsonResponse(data, 200, request);
       }
 
@@ -343,6 +352,9 @@ export default {
         let payload;
         try { payload = await request.json(); } catch (e) {
           return jsonError('Invalid JSON payload', 400, request);
+        }
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+          return jsonError('Payload must be a JSON object', 400, request);
         }
 
         // Stale-write guard (optimistic concurrency): the client must tell us which
@@ -377,6 +389,7 @@ export default {
 
         const count = (payload.watched||[]).length + (payload.to_watch||[]).length;
         const saved_at = new Date().toISOString();
+        payload.synced_at = saved_at; // keep the stored copy in step with _meta.saved_at
         await env.DATA_KV.put(DATA_KEY, JSON.stringify(payload));
         await env.DATA_KV.put(DATA_KEY + '_meta', JSON.stringify({ saved_at, count }));
         return jsonResponse({ success: true, saved_at, count }, 200, request);

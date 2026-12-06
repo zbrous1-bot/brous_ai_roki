@@ -790,6 +790,24 @@
     // We store it in localStorage (per-browser). Username is ignored by the Worker.
     let apiPassword = Store.getItem('brous_password') || '';
 
+    // The Worker counts every failed password attempt per IP and locks the whole IP out
+    // after a handful, correct password included. So once the server has said "wrong
+    // password" for the one we hold, stop sending it: background pollers (Play status,
+    // sync) would otherwise keep adding failures and lock out every device on the same
+    // network, including the Mac that polls the Play queue. Requests to password-gated
+    // routes with no password at all are skipped for the same reason, since they can only
+    // fail. Entering a different password (managePassword) lifts the block.
+    let _rejectedPassword = null;
+    function passwordBlocked() {
+      return !apiPassword || apiPassword === _rejectedPassword;
+    }
+    function markPasswordRejected() {
+      if (!apiPassword || apiPassword === _rejectedPassword) return;
+      _rejectedPassword = apiPassword;
+      if (typeof showToast === 'function') showToast('Saved password was rejected. Re-enter it in Settings.', 'error');
+    }
+    function clearPasswordRejected() { _rejectedPassword = null; }
+
     // Optional: Custom API base for direct Worker access (useful for local testing, tunnels,
     // or falling back to the standalone horror-roki Worker if the Pages Function ever needs
     // to be bypassed). Example: 'https://your-worker.your-account.workers.dev'
@@ -1572,6 +1590,7 @@
       }
       console.log('[Horror Roki] apiFetch to:', url, 'status will be checked next');
       if (res.status === 401) {
+        markPasswordRejected();
         // Only wipe password for non-data routes.
         if (!isDataPath) {
           Store.removeItem('brous_password');

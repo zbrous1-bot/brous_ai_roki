@@ -65,16 +65,21 @@
     }
 
     function minifyPayload() {
-      // v3 format: ultra-compact
-      // watched: just {i:id, r:rating, m:mediaType} — we re-fetch poster/title from TMDB on import if needed
-      // to_watch: keep enough to display (title, poster, year, genres)
-      // disliked: just id numbers
-      const wf = ['id','title','poster_path','vote_average','release_date','genre_ids','_mediaType','_rating'];
+      // v3 format: compact keys. Every list carries enough to display a row and to keep
+      // the title's own media type, because a TV id and a movie id can collide.
+      //   w: watched   {i:id, m:mediaType, t:title, p:poster, v:vote, d:date, g:genres, r:rating, s:watched-at}
+      //   q: to watch  full objects, trimmed to the fields below
+      //   d: disliked  {i, m, t, p, v, d, g}   (older links carry bare ids, still accepted)
+      //   n: passed    {i, m, t, p, v, d, g}
+      // The rating is the app's `rating` field. Earlier versions wrote x._rating, which the
+      // app never sets, so every transferred title arrived unrated.
       const qf = ['id','title','poster_path','vote_average','release_date','genre_ids','_mediaType'];
+      const slim = x => ({ i: x.id, m: x._mediaType || 'movie', t: x.title || x.name, p: x.poster_path, v: x.vote_average, d: x.release_date, g: x.genre_ids });
       return {
-        w: watchedList.map(x => ({i:x.id,r:x._rating||0,m:x._mediaType||'movie',t:x.title,p:x.poster_path,v:x.vote_average,d:x.release_date,g:x.genre_ids})),
+        w: watchedList.map(x => ({ ...slim(x), r: x.rating || 0, s: x._ts })),
         q: toWatchList.map(x => { const o={}; qf.forEach(f=>{if(x[f]!==undefined)o[f]=x[f];}); return o; }),
-        d: dislikedList.map(x => x.id),
+        d: dislikedList.map(slim),
+        n: notInterestedList.map(slim),
         v: '3'
       };
     }
@@ -91,10 +96,21 @@
     }
     function expandPayloadRaw(raw) {
       if (raw.v === '3') {
+        const row = x => ({ id: x.i, _mediaType: x.m === 'tv' ? 'tv' : 'movie', title: x.t, poster_path: x.p, vote_average: x.v, release_date: x.d, genre_ids: Array.isArray(x.g) ? x.g : [] });
+        const rows = list => (Array.isArray(list) ? list : [])
+          .filter(x => x != null)
+          .map(x => (typeof x === 'object' ? row(x) : { id: x, _mediaType: 'movie' })); // bare ids from older links
         return {
-          watched:  (raw.w||[]).map(x => ({id:x.i,_rating:x.r,_mediaType:x.m||'movie',title:x.t,poster_path:x.p,vote_average:x.v,release_date:x.d,genre_ids:x.g||[]})),
+          watched: (Array.isArray(raw.w) ? raw.w : []).filter(x => x && typeof x === 'object').map(x => {
+            const o = row(x);
+            const r = Math.round(Number(x.r));
+            o.rating = r >= 1 && r <= 5 ? r : null; // old links wrote 0 for everything
+            if (Number.isFinite(Number(x.s)) && Number(x.s) > 0) o._ts = Number(x.s);
+            return o;
+          }),
           to_watch: raw.q || [],
-          disliked: (raw.d||[]).map(id => ({id, _mediaType:'movie'}))
+          disliked: rows(raw.d),
+          not_interested: rows(raw.n)
         };
       }
       // v1/v2 legacy
@@ -103,6 +119,56 @@
         to_watch: raw.to_watch || raw.q || [],
         disliked: (raw.disliked || raw.d || []).map(x => typeof x === 'number' ? {id:x,_mediaType:'movie'} : x)
       };
+    }
+
+    // A transfer REPLACES this device's lists with the link's contents, so say so first and
+    // let the person back out. Returns true to go ahead.
+    function confirmTransferReplace(data) {
+      const n = l => (l ? l.length : 0);
+      const parts = [
+        [n(data.watched), 'watched'], [n(data.to_watch), 'to watch'],
+        [n(data.disliked), 'disliked'], [n(data.not_interested), 'passed'],
+      ].filter(([c]) => c > 0).map(([c, label]) => `${c} ${label}`);
+      if (!parts.length) { alert('That link has no titles in it.'); return false; }
+      return confirm(
+        `Replace this device's library with the link's contents (${parts.join(', ')})?\n\n` +
+        'Titles on this device that are not in the link will be removed.'
+      );
+    }
+
+    // Swap in the transferred lists (only the ones the link actually carries), redraw, and
+    // save to the cloud. The save is a normal one, not forced: if another device wrote in
+    // the meantime, pushToServer pulls and merges that instead of overwriting it. Both the
+    // pasted-link import and the banner's Load button come through here.
+    async function applyTransferData(data) {
+      let count = 0;
+      if (data.watched && data.watched.length) {
+        watchedList = data.watched;
+        Store.setItem('horror_roki_watched', JSON.stringify(watchedList));
+        count += data.watched.length;
+      }
+      if (data.to_watch && data.to_watch.length) {
+        toWatchList = data.to_watch;
+        Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList));
+        count += data.to_watch.length;
+      }
+      if (data.disliked && data.disliked.length) {
+        dislikedList = data.disliked;
+        Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList));
+      }
+      if (data.not_interested && data.not_interested.length) {
+        notInterestedList = data.not_interested;
+        Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList));
+      }
+      watchedIds = new Set([...toWatchList,...watchedList,...dislikedList,...notInterestedList].map(w=>`${w.id}:${w._mediaType||'movie'}`));
+      if (typeof invalidateTasteCache === 'function') invalidateTasteCache();
+
+      // Each render is wrapped so one failure doesn't block the rest.
+      try { updateAllLibraryRenders(); } catch(e) { console.warn('[Transfer] render error:', e); }
+      try { renderPersonalStats(); } catch(e) { console.warn('[Transfer] stats error:', e); }
+      try { if (typeof updateHomeSnapshot === 'function') updateHomeSnapshot(); } catch(e) { console.warn('[Transfer] home snapshot error:', e); }
+      try { await pushToServer(true); } catch(e) { console.warn('[Transfer] cloud save error:', e); }
+      return count;
     }
 
     function showTransferModal() {
@@ -271,34 +337,11 @@
 
         const raw = JSON.parse(json);
         const data = expandPayload(raw);
-        let count = 0;
-
-        if (data.watched && data.watched.length)  {
-          watchedList = data.watched;
-          Store.setItem('horror_roki_watched', JSON.stringify(watchedList));
-          count += data.watched.length;
+        if (!confirmTransferReplace(data)) {
+          setStatus('Cancelled. Nothing was changed.', '#a1a1aa');
+          return;
         }
-        if (data.to_watch && data.to_watch.length) {
-          toWatchList = data.to_watch;
-          Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList));
-          count += data.to_watch.length;
-        }
-        if (data.disliked && data.disliked.length) {
-          dislikedList = data.disliked;
-          Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList));
-        }
-        if (data.not_interested && data.not_interested.length) {
-          notInterestedList = data.not_interested;
-          Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList));
-        }
-
-        watchedIds = new Set([...toWatchList,...watchedList,...dislikedList,...notInterestedList].map(w=>`${w.id}:${w._mediaType||'movie'}`));
-
-        // Safe render calls — each wrapped so one failure doesn’t block the rest
-        try { updateAllLibraryRenders(); } catch(e) { console.warn('[Transfer] render error:', e); }
-        try { renderPersonalStats(); } catch(e) { console.warn('[Transfer] stats error:', e); }
-        try { if (typeof updateHomeSnapshot === 'function') updateHomeSnapshot(); } catch(e) { console.warn('[Transfer] home snapshot error:', e); }
-        try { await pushToServer(true, true); } catch(e) { console.warn('[Transfer] cloud save error:', e); }
+        const count = await applyTransferData(data);
 
         setStatus(`✓ Loaded ${count} titles!`, '#4ade80');
 
@@ -349,15 +392,12 @@
           if (!json) { setStatus('Could not decode — try pasting the link manually.', '#f87171'); if (btn) { btn.textContent='Load'; btn.disabled=false; } return; }
           const raw = JSON.parse(json);
           const data = expandPayload(raw);
-          let count = 0;
-          if (data.watched.length)  { watchedList  = data.watched;  Store.setItem('horror_roki_watched',  JSON.stringify(watchedList));  count += data.watched.length; }
-          if (data.to_watch.length) { toWatchList  = data.to_watch; Store.setItem('horror_roki_towatch',  JSON.stringify(toWatchList));  count += data.to_watch.length; }
-          if (data.disliked.length) { dislikedList = data.disliked; Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList)); }
-          watchedIds = new Set([...toWatchList,...watchedList,...dislikedList,...notInterestedList].map(w=>`${w.id}:${w._mediaType||'movie'}`));
-          if (typeof updateAllLibraryRenders === 'function') updateAllLibraryRenders();
-          if (typeof renderPersonalStats === 'function') renderPersonalStats();
-          if (typeof updateHomeSnapshot === 'function') updateHomeSnapshot();
-          await pushToServer(true, true);
+          if (!confirmTransferReplace(data)) {
+            setStatus('Cancelled. Nothing was changed.', '#a1a1aa');
+            if (btn) { btn.textContent = 'Load'; btn.disabled = false; }
+            return;
+          }
+          const count = await applyTransferData(data);
           setStatus(`✓ Loaded ${count} titles!`, '#4ade80');
           // Clean URL
           const clean = new URL(window.location.href);
@@ -602,6 +642,7 @@
 
       apiPassword = entered;
       Store.setItem('brous_password', apiPassword);
+      clearPasswordRejected(); // the server just accepted this one, so lift any earlier block
       const btn = document.getElementById('pass-btn');
       if (btn) {
         btn.textContent = '🔐 OK';
