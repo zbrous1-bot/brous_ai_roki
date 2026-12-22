@@ -703,8 +703,9 @@
       }
       .tonight-hero-actions { gap: 6px !important; }
       .tonight-hero-actions button {
-        font-size: 11px !important;
-        padding: 8px 11px !important;
+        font-size: 13px !important;
+        padding: 10px 12px !important;
+        min-height: 44px !important;
       }
 
       /* For You rec cards — full-width posters in the grid, not 104×156 hacks */
@@ -2356,9 +2357,10 @@
       .tonight-hero-body { gap: 8px; }
     }
     .tonight-hero-actions button {
-      font-size: 12px;
-      font-weight: 600;
-      padding: 9px 14px;
+      font-size: 14px;
+      font-weight: 650;
+      padding: 10px 16px;
+      min-height: 44px;
       border-radius: 9999px;
       border: 1px solid transparent;
       cursor: pointer;
@@ -4892,11 +4894,19 @@
 .recs-genre-bar { margin: 0 2px 12px; min-width: 0; }
 .recs-genre-row {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  padding-bottom: 2px;
 }
 .recs-genre-row:empty { display: none; }
-.recs-genre-row button { max-width: 100%; }
+.recs-genre-row button {
+  flex: 0 0 auto;
+  max-width: none;
+  white-space: nowrap;
+}
 .recs-menu-genres {
   display: flex;
   flex-wrap: wrap;
@@ -4919,7 +4929,7 @@
   border-color: #dc2626;
   color: #fff;
 }
-.recs-filter-source { display: none !important; }
+.recs-filter-source { display: block; margin-top: 8px; }
 .recs-menu-label {
   font-size: 10px;
   font-weight: 700;
@@ -5010,11 +5020,12 @@
     overflow-wrap: anywhere;
   }
   .tonight-hero-actions button {
-    flex: 1 1 calc(50% - 6px);
+    flex: 1 1 calc(33% - 6px);
     min-width: 0;
     text-align: center;
-    padding: 8px 6px !important;
-    font-size: 12px !important;
+    padding: 10px 8px !important;
+    font-size: 13px !important;
+    min-height: 44px;
   }
   .rec-card-actions { flex-wrap: wrap; }
   .rec-q-btn, .rec-pass-btn { min-width: 0; }
@@ -5339,5 +5350,186 @@ html:not(.light) .section-header { color: #8e8e98; }
   #recs-genre-chips { display: none !important; }
 }
 
-/* Play buttons only show once a Streaming Engine is reachable (see js/roku-play.js). */
-body.engine-offline .roku-play-btn { display: none !important; }
+/* Play stays on screen when the Mac is asleep. The label swaps to "Engine offline". */
+.roku-play-btn { display: inline-flex; align-items: center; justify-content: center; }
+.play-off { display: none; }
+body.engine-offline .roku-play-btn { display: inline-flex !important; opacity: 0.72; }
+body.engine-offline .roku-play-btn .play-on { display: none; }
+body.engine-offline .roku-play-btn .play-off { display: inline; }
+body.engine-offline .roku-play-btn.play-busy .play-off { display: none; }
+body.engine-offline .roku-play-btn.play-busy .play-on { display: inline; }
+
+/* Next title in the queue, pinned above Tonight's pick. */
+.for-you-next {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 2px 12px;
+  padding: 8px 10px;
+  border-radius: 16px;
+  background: #18181b;
+  border: 1px solid #27272a;
+}
+.for-you-next.hidden { display: none; }
+.for-you-next-open {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+}
+.for-you-next-poster {
+  width: 36px;
+  height: 54px;
+  object-fit: cover;
+  border-radius: 6px;
+  flex-shrink: 0;
+  background: #27272a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.for-you-next-copy { display: flex; flex-direction: column; min-width: 0; }
+.for-you-next-kicker {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #a1a1aa;
+}
+.for-you-next-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: #f4f4f5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.for-you-next-year { font-size: 12px; color: #a1a1aa; }
+.for-you-next-play {
+  flex-shrink: 0;
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 999px;
+}
+
+/* Whole-library search results, grouped by list. */
+.library-search-hits {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: 1px solid #3f3f46;
+  border-radius: 16px;
+  background: #18181b;
+}
+.library-search-hits.hidden { display: none; }
+.library-search-group + .library-search-group { margin-top: 8px; }
+.library-search-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #a1a1aa;
+  margin-bottom: 2px;
+}
+.library-search-hit {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: #f4f4f5;
+  font-size: 14px;
+  padding: 6px 2px;
+  cursor: pointer;
+}
+.library-search-hit:hover { color: #6ee7b7; }
+.library-search-empty { font-size: 13px; color: #a1a1aa; }
+
+/* Watched compact rows: title, year, your rating. */
+#watched-content.library-rows {
+  display: flex !important;
+  flex-direction: column !important;
+  grid-template-columns: none !important;
+  gap: 6px !important;
+}
+#watched-content.library-rows .library-card,
+#watched-content.library-rows .library-item {
+  flex-direction: row !important;
+  align-items: center !important;
+  padding: 6px 10px !important;
+  gap: 10px !important;
+  border-radius: 14px !important;
+  transform: none !important;
+}
+#watched-content.library-rows .library-card:hover,
+#watched-content.library-rows .library-item:hover { transform: none !important; }
+#watched-content.library-rows .lib-poster {
+  width: 40px !important;
+  height: 60px !important;
+  aspect-ratio: auto !important;
+  border-radius: 6px !important;
+  flex-shrink: 0 !important;
+}
+#watched-content.library-rows .lib-poster img { border-radius: 6px !important; }
+#watched-content.library-rows .lib-body {
+  flex-direction: row !important;
+  align-items: center !important;
+  gap: 8px !important;
+  min-width: 0;
+}
+#watched-content.library-rows .lib-title {
+  -webkit-line-clamp: 1;
+  font-size: 14px;
+  flex: 1;
+  min-width: 0;
+}
+#watched-content.library-rows .lib-meta { flex-wrap: nowrap; margin-left: auto; }
+#watched-content.library-rows .wtw-block,
+#watched-content.library-rows .lib-actions,
+#watched-content.library-rows .lib-external-links,
+#watched-content.library-rows .library-genre-tag { display: none !important; }
+
+/* Curator picks as cards, with Queue / Rate / Pass in a row. */
+.curator-pick-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 18px;
+  background: #09090b;
+  border: 1px solid #27272a;
+}
+.curator-pick-card-main { display: flex; gap: 12px; min-width: 0; }
+.curator-pick-poster {
+  width: 92px;
+  height: 138px;
+  object-fit: cover;
+  border-radius: 12px;
+  flex-shrink: 0;
+  background: #27272a;
+}
+.curator-pick-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 28px;
+  color: #71717a;
+}
+.curator-pick-copy { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.curator-pick-title { font-size: 16px; font-weight: 700; color: #f4f4f5; line-height: 1.25; }
+.curator-pick-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.curator-pick-card-actions { display: flex; gap: 8px; }
+.curator-pick-card-actions button {
+  flex: 1;
+  min-height: 40px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}

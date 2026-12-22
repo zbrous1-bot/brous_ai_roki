@@ -64,13 +64,13 @@ async function download(url) {
 }
 
 function buildSql(tsv, outPath) {
-  // Rebuild the table from scratch rather than upserting into the existing one. The
-  // dump is a full snapshot, not a delta, so a fresh table is both simpler and
-  // self-healing — a row IMDb has since removed disappears instead of lingering
-  // forever. DROP + CREATE + INSERT runs inside wrangler's import as one file.
+  // Rebuild into a side table, then swap. The dump is a full snapshot, not a delta,
+  // so a fresh table is self-healing — a row IMDb has since removed disappears.
+  // Inserts land in imdb_ratings_next while the live table keeps serving the previous
+  // snapshot. The swap at the end is the only moment /api/ratings can miss.
   const out = fs.createWriteStream(outPath);
-  out.write('DROP TABLE IF EXISTS imdb_ratings;\n');
-  out.write('CREATE TABLE imdb_ratings (tconst TEXT PRIMARY KEY, rating REAL NOT NULL, votes INTEGER NOT NULL);\n');
+  out.write('DROP TABLE IF EXISTS imdb_ratings_next;\n');
+  out.write('CREATE TABLE imdb_ratings_next (tconst TEXT PRIMARY KEY, rating REAL NOT NULL, votes INTEGER NOT NULL);\n');
 
   let kept = 0;
   let skipped = 0;
@@ -78,7 +78,7 @@ function buildSql(tsv, outPath) {
 
   const flush = () => {
     if (!batch.length) return;
-    out.write(`INSERT INTO imdb_ratings (tconst,rating,votes) VALUES ${batch.join(',')};\n`);
+    out.write(`INSERT INTO imdb_ratings_next (tconst,rating,votes) VALUES ${batch.join(',')};\n`);
     batch = [];
   };
 
@@ -110,6 +110,8 @@ function buildSql(tsv, outPath) {
     if (batch.length >= ROWS_PER_INSERT) flush();
   }
   flush();
+  out.write('DROP TABLE IF EXISTS imdb_ratings;\n');
+  out.write('ALTER TABLE imdb_ratings_next RENAME TO imdb_ratings;\n');
   out.end();
 
   return new Promise((resolve, reject) => {

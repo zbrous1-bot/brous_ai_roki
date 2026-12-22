@@ -8,6 +8,8 @@
     // On a library whose average sits near 4.4, another 5 is ordinary and a 3 is the signal.
     let _meanCache = undefined;      // null = computed, too small to personalize
     let _dominantCache = null;       // Set of genre ids on >=45% of above-average titles
+    let _poolGen = 0;
+    let _lastRecDisplay = [];
 
     function invalidateTasteCache() {
       _meanCache = undefined;
@@ -62,7 +64,7 @@
       const ids = new Set();
       if (n >= 12) {
         Object.entries(counts).forEach(([id, c]) => {
-          if (c / n >= 0.22) ids.add(Number(id));
+          if (c / n >= 0.45) ids.add(Number(id));
         });
       }
       if (typeof watchedList !== 'undefined' && src === watchedList) _dominantCache = ids;
@@ -133,7 +135,8 @@
         let overlap = 0;
         (w.genre_ids || []).forEach(g => { if (specific.has(Number(g))) overlap++; });
         if (overlap < 1) return;
-        const score = overlap * 20 + r * 2 + (w._ts ? Math.min(4, (Date.now() - (Date.now() - w._ts)) / 1e15) : 0);
+        const ageDays = w._ts ? Math.max(0, (Date.now() - w._ts) / 86400000) : 400;
+        const score = overlap * 20 + r * 2 + Math.exp(-ageDays / 140) * 4;
         if (score > bestScore) { bestScore = score; best = w; }
       });
       return best;
@@ -923,27 +926,44 @@
       }
     }
 
-    // Place pinned title as hero when still eligible; otherwise adopt a new pin.
+    // Lane rows (series gap, outside taste, collection) are not Tonight's pick.
+    function isTonightLaneItem(it) {
+      return !!(it && (it._outside || it._seriesGap || it._source === 'collection'));
+    }
+
+    // Same choice renderTonightHero uses: first non-lane row, else the head.
+    function firstHeroCandidate(list) {
+      if (!list || !list.length) return null;
+      return list.find(it => !isTonightLaneItem(it)) || list[0] || null;
+    }
+
+    // Place pinned title as hero when it is still a hero candidate; otherwise adopt
+    // the title that will actually be painted, not a lane row sitting at display[0].
     function applyTonightPin(display, scored) {
       const pin = readTonightPin();
       const keyOf = (it) => `${it.id}:${it._mediaType || 'movie'}`;
+      const promote = (it, source) => {
+        const k = keyOf(it);
+        return [it, ...source.filter(x => keyOf(x) !== k)].slice(0, Math.max(source.length, 1));
+      };
       if (!display.length) {
         try { Store.removeItem(TONIGHT_PIN_KEY); } catch (_) {}
         return display;
       }
       if (pin) {
-        const inDisplay = display.find(it => keyOf(it) === `${pin.id}:${pin.mediaType}`);
-        if (inDisplay) {
-          return [inDisplay, ...display.filter(it => it !== inDisplay)];
+        const pinKey = `${pin.id}:${pin.mediaType}`;
+        const inDisplay = display.find(it => keyOf(it) === pinKey);
+        // A pin stuck on a lane title is not the painted hero. Fall through.
+        if (inDisplay && !isTonightLaneItem(inDisplay)) return promote(inDisplay, display);
+        if (!inDisplay) {
+          const inScored = (scored || []).find(it => keyOf(it) === pinKey);
+          if (inScored && !isTonightLaneItem(inScored)) return promote(inScored, display);
         }
-        const inScored = (scored || []).find(it => keyOf(it) === `${pin.id}:${pin.mediaType}`);
-        if (inScored) {
-          return [inScored, ...display.filter(it => keyOf(it) !== keyOf(inScored))].slice(0, Math.max(display.length, 1));
-        }
-        // Pin no longer eligible — fall through to new pin
       }
-      writeTonightPin(display[0]);
-      return display;
+      const hero = firstHeroCandidate(display);
+      if (!hero) return display;
+      writeTonightPin(hero);
+      return display[0] === hero ? display : promote(hero, display);
     }
 
     // Diversity interleave: round-robin across top genres so the top 40 isn't mono-genre.
@@ -1194,7 +1214,8 @@
       // rather than derived from what happens to be in the current pool.
       Object.entries(KEYWORD_POOLS).forEach(([key, pool]) => {
         const btn = document.createElement('button');
-        btn.textContent = pool.chip;
+        const n = keywordPoolActive === key ? (currentRecPool || []).length : 0;
+        btn.textContent = keywordPoolActive === key ? `${pool.chip} · ${n}` : pool.chip;
         btn.className = `text-xs px-3 py-1.5 rounded-full border transition-colors ${keywordPoolActive === key ? 'bg-red-700 border-red-600 text-white' : 'bg-zinc-800 border-zinc-700 text-zinc-300 hover:border-zinc-500'}`;
         btn.onclick = () => { collapseRecsGenreFilter(); toggleKeywordPool(key); };
         wrap.appendChild(btn);
@@ -1234,7 +1255,10 @@
       const { counts, total } = genreChoicesFromPool();
       const rows = [{ v: 'all', label: `All genres · ${total}`, on: !keywordPoolActive && recGenreFilter === null }];
       available.forEach(g => rows.push({ v: 'g:' + g.id, label: counts[g.id] ? `${g.name} · ${counts[g.id]}` : g.name, on: !keywordPoolActive && recGenreFilter === g.id }));
-      Object.entries(KEYWORD_POOLS).forEach(([key, pool]) => rows.push({ v: 'k:' + key, label: pool.chip, on: keywordPoolActive === key }));
+      Object.entries(KEYWORD_POOLS).forEach(([key, pool]) => {
+        const n = keywordPoolActive === key ? (currentRecPool || []).length : 0;
+        rows.push({ v: 'k:' + key, label: keywordPoolActive === key ? `${pool.chip} · ${n}` : pool.chip, on: keywordPoolActive === key });
+      });
       sel.innerHTML = '';
       rows.forEach(r => {
         const o = document.createElement('option');
@@ -1289,6 +1313,24 @@
       } catch (_) {}
     }
 
+    // Directed films only. discover?with_crew= also returns writer and producer credits.
+    async function directorMovieIds(personId) {
+      if (personId == null) return [];
+      try {
+        const data = await apiFetch('/api/tmdb/3/person/' + personId + '/movie_credits');
+        const ids = [];
+        const seen = new Set();
+        ((data && data.crew) || []).forEach(c => {
+          if (!c || c.job !== 'Director' || c.id == null || seen.has(c.id)) return;
+          seen.add(c.id);
+          ids.push(c.id);
+        });
+        return ids;
+      } catch (_) {
+        return [];
+      }
+    }
+
     // One credits + keywords fetch. A positive rating stores the facts on the row.
     // A negative weight also sinks that director's other films.
     async function stampTitleFacts(item, weight) {
@@ -1316,8 +1358,8 @@
         if (w > 0 && director && director.id) {
           _dislikedPersonScores[director.id] = (_dislikedPersonScores[director.id] || 0) + w;
           if (_dislikedPersonScores[director.id] >= 2) {
-            const films = await apiFetch(`/api/tmdb/3/discover/movie?with_crew=${director.id}&sort_by=popularity.desc&page=1`).catch(() => null);
-            (films && films.results || []).forEach(r => _dislikedPenaltyIds.add(`${r.id}:movie`));
+            const ids = await directorMovieIds(director.id);
+            ids.forEach(id => _dislikedPenaltyIds.add(`${id}:movie`));
           }
         }
         if (w > 0) {
@@ -1357,6 +1399,7 @@
         _seriesGap: !!it._seriesGap,
         _outside: !!it._outside,
         _togetherLabel: it._togetherLabel || null,
+        imdb_id: /^tt\d+$/.test(it.imdb_id || '') ? it.imdb_id : null,
         imdb_rating: it.imdb_rating || null,
         imdb_votes: it.imdb_votes || 0,
         runtime: it.runtime || null,
@@ -1492,6 +1535,7 @@
     async function refreshRecPool(options = {}) {
       if (_recPoolLoading) return; // prevent double-fire / infinite loop
       _recPoolLoading = true;
+      const poolGen = ++_poolGen;
       const append = !!options.append;
       if (!append) recVisibleLimit = REC_VISIBLE_START;
       // A throw here used to leave _recPoolLoading stuck, so every later
@@ -1502,10 +1546,10 @@
         _likedSubTaste = Object.create(null);
       }
 
-      // A full rebuild replaces currentRecPool outright, so a stale keyword-pool snapshot
-      // (see toggleKeywordPool) would no longer have anything sensible to restore later —
-      // drop it rather than let the chip lie about being active.
-      if (keywordPoolActive) { keywordPoolActive = null; _keywordPoolSnapshot = null; }
+      // A full rebuild replaces currentRecPool. An append (Show more) must not:
+      // clearing the chip here and then concatenating discover pages blends a
+      // Found Footage or Cosmic Horror pool with the broad catalog.
+      if (!append && keywordPoolActive) { keywordPoolActive = null; _keywordPoolSnapshot = null; }
 
       const grid = document.getElementById('recs-grid');
       const empty = document.getElementById('recs-empty');
@@ -1645,19 +1689,14 @@
                 try {
                   const d = await apiFetch(url).catch(() => null);
                   (d?.results || []).forEach(r => {
-                    let adjBoost = boost;
-                    // If this row came from a keyword discover, soft-cut boost when those
-                    // themes overlap keywords the user has repeatedly disliked.
-                    if (keywordIds && keywordIds.length && _dislikedKeywordScores) {
-                      let pen = 0;
-                      keywordIds.forEach(id => { pen += _dislikedKeywordScores[id] || 0; });
-                      if (pen > 0) adjBoost -= Math.min(boost, 0.35 * Math.sqrt(pen));
-                    }
+                    // Keyword penalties are applied once, in scoreItemDetailed, after
+                    // phase 1b rebuilds _dislikedKeywordScores. Cutting the boost here
+                    // used the previous refresh's map and then counted again at score time.
                     affinityTagged.push({
                       ...r,
                       _mediaType: 'movie',
                       _affinityReason: reason,
-                      _affinityBoost: adjBoost,
+                      _affinityBoost: boost,
                       _affinityKeywordIds: keywordIds || null,
                     });
                   });
@@ -1739,14 +1778,17 @@
             if (misses.some(x => x.key === key)) return;
             misses.push({ m, weight, key, mt });
           };
-          (watchedList || []).filter(m => (m.rating || 0) >= 1 && (m.rating || 0) <= 2).slice(0, 8)
+          // Movie dislikes first. Low ratings and TV rows used to fill the window
+          // and drop every movie dislike before the keyword map was built.
+          (dislikedList || []).filter(m => m && m._mediaType !== 'tv').slice(0, 12)
+            .forEach(m => pushMiss(m, 1.8));
+          (watchedList || []).filter(m => m && m._mediaType !== 'tv' && (m.rating || 0) >= 1 && (m.rating || 0) <= 2).slice(0, 8)
             .forEach(m => pushMiss(m, 2.2));
-          (watchedList || []).filter(m => m.rating === 3).slice(0, 6)
+          (watchedList || []).filter(m => m && m._mediaType !== 'tv' && m.rating === 3).slice(0, 6)
             .forEach(m => pushMiss(m, 1.5));
-          (dislikedList || []).slice(0, 8).forEach(m => pushMiss(m, 1.8));
-          (typeof notInterestedList !== 'undefined' ? notInterestedList : []).slice(0, 8)
+          (typeof notInterestedList !== 'undefined' ? notInterestedList : []).filter(m => m && m._mediaType !== 'tv').slice(0, 8)
             .forEach(m => pushMiss(m, 1.1));
-          const movieMisses = misses.filter(x => x.mt === 'movie').slice(0, 14);
+          const movieMisses = misses.filter(x => x.mt === 'movie').slice(0, 20);
           if (movieMisses.length) {
             try {
               movieMisses.forEach(x => {
@@ -1794,13 +1836,10 @@
                 .slice(0, 4)
                 .map(([id]) => id);
               if (strongDislikedDirectors.length) {
-                const dirFilms = await Promise.allSettled(
-                  strongDislikedDirectors.map(id =>
-                    apiFetch(`/api/tmdb/3/discover/movie?with_crew=${id}&sort_by=popularity.desc&page=1`))
-                );
+                const dirFilms = await Promise.allSettled(strongDislikedDirectors.map(id => directorMovieIds(id)));
                 dirFilms.forEach(res => {
                   if (res.status !== 'fulfilled') return;
-                  (res.value.results || []).forEach(r => _dislikedPenaltyIds.add(`${r.id}:movie`));
+                  (res.value || []).forEach(id => _dislikedPenaltyIds.add(`${id}:movie`));
                 });
               }
             } catch (e) {
@@ -2018,6 +2057,7 @@
         // with TMDB's, so scoring without them would silently fall back to TMDB-only and
         // rank a 350-title pool off vote counts a fraction the size.
         await attachImdbRatings(mapped);
+        if (poolGen !== _poolGen) return;
         currentRecPool = append ? currentRecPool.concat(mapped) : mapped;
         recPageCursor = startPage + pageCount;
         _recPoolLastRefreshed = new Date();
@@ -2033,6 +2073,7 @@
           recomputeRecommendations();
         }
       } catch (e) {
+        if (poolGen !== _poolGen) return;
         console.error('[Recs] Refresh pool failed:', e);
         let poolMsg = 'Failed to load recommendations. Check Settings → Advanced, then your connection.';
         if (e.status === 401) poolMsg = 'Wrong password. Set it in Settings → Advanced.';
@@ -2068,6 +2109,9 @@
         reveal();
         return;
       }
+      // A keyword pool that did not grow is already fully on screen. Appending
+      // the broad discover pages would turn the chip off and blend the grid.
+      if (keywordPoolActive) return;
       // The ranked list is already on screen. Pull a deeper page, still
       // inside the raised window so the new titles can actually paint.
       await refreshRecPool({ append: true });
@@ -2094,6 +2138,7 @@
     async function loadFoundFootage() {
       if (_foundFootageLoading) return;
       _foundFootageLoading = true;
+      const poolGen = ++_poolGen;
       const grid = document.getElementById('recs-grid');
       const empty = document.getElementById('recs-empty');
       if (empty) empty.classList.add('hidden');
@@ -2179,10 +2224,11 @@
           });
         }
         if (!mapped.length) {
-          if (grid) grid.innerHTML = `<div class="empty-state col-span-full"><span class="empty-state-icon">🎥</span><div class="text-zinc-300 font-medium">No found-footage titles loaded</div><div class="text-zinc-500 text-xs mt-1">Check Settings → Advanced, or your connection.</div></div>`;
+          if (poolGen === _poolGen) leaveFailedKeywordPool(grid, `<div class="empty-state col-span-full"><span class="empty-state-icon">🎥</span><div class="text-zinc-300 font-medium">No found-footage titles loaded</div><div class="text-zinc-500 text-xs mt-1">Check Settings → Advanced, or your connection.</div></div>`);
           return;
         }
         await attachImdbRatings(mapped);
+        if (poolGen !== _poolGen) return;
         currentRecPool = mapped;
         _recPoolLastRefreshed = new Date();
         if (typeof updateHomeSnapshot === 'function') updateHomeSnapshot();
@@ -2191,7 +2237,7 @@
         setRecMediaFilter('all');   // resets toggle styling + triggers recompute/render
         showToast(`Found footage: ${mapped.length} titles`);
       } catch (e) {
-        if (grid) grid.innerHTML = `<div class="empty-state col-span-full"><span class="empty-state-icon">⚠️</span><div class="text-zinc-300 font-medium">Couldn't load found footage</div></div>`;
+        if (poolGen === _poolGen) leaveFailedKeywordPool(grid, `<div class="empty-state col-span-full"><span class="empty-state-icon">⚠️</span><div class="text-zinc-300 font-medium">Couldn't load found footage</div></div>`);
       } finally {
         _foundFootageLoading = false;
       }
@@ -2215,10 +2261,20 @@
     // Verified against production: 72 rows fetched, gate keeps 69, and the three it discards
     // are correct (The Spine of Night and Howard Lovecraft & the Undersea Kingdom are
     // animated; Spectral Shadows is tagged Documentary/Reality).
+    function leaveFailedKeywordPool(grid, emptyHtml) {
+      const hadSnapshot = !!_keywordPoolSnapshot;
+      exitKeywordPoolMode();
+      if (!hadSnapshot) {
+        if (grid) grid.innerHTML = emptyHtml;
+        if (typeof renderRecGenreChips === 'function') renderRecGenreChips();
+      }
+    }
+
     let _cosmicHorrorLoading = false;
     async function loadCosmicHorror() {
       if (_cosmicHorrorLoading) return;
       _cosmicHorrorLoading = true;
+      const poolGen = ++_poolGen;
       const grid = document.getElementById('recs-grid');
       const empty = document.getElementById('recs-empty');
       if (empty) empty.classList.add('hidden');
@@ -2272,10 +2328,11 @@
           });
         }
         if (!mapped.length) {
-          if (grid) grid.innerHTML = `<div class="empty-state col-span-full"><span class="empty-state-icon">🐙</span><div class="text-zinc-300 font-medium">No cosmic-horror titles loaded</div><div class="text-zinc-500 text-xs mt-1">Check Settings → Advanced, or your connection.</div></div>`;
+          if (poolGen === _poolGen) leaveFailedKeywordPool(grid, `<div class="empty-state col-span-full"><span class="empty-state-icon">🐙</span><div class="text-zinc-300 font-medium">No cosmic-horror titles loaded</div><div class="text-zinc-500 text-xs mt-1">Check Settings → Advanced, or your connection.</div></div>`);
           return;
         }
         await attachImdbRatings(mapped);
+        if (poolGen !== _poolGen) return;
         currentRecPool = mapped;
         _recPoolLastRefreshed = new Date();
         if (typeof updateHomeSnapshot === 'function') updateHomeSnapshot();
@@ -2284,7 +2341,7 @@
         setRecMediaFilter('all');   // resets toggle styling + triggers recompute/render
         showToast(`Cosmic horror: ${mapped.length} titles`);
       } catch (e) {
-        if (grid) grid.innerHTML = `<div class="empty-state col-span-full"><span class="empty-state-icon">⚠️</span><div class="text-zinc-300 font-medium">Couldn't load cosmic horror</div></div>`;
+        if (poolGen === _poolGen) leaveFailedKeywordPool(grid, `<div class="empty-state col-span-full"><span class="empty-state-icon">⚠️</span><div class="text-zinc-300 font-medium">Couldn't load cosmic horror</div></div>`);
       } finally {
         _cosmicHorrorLoading = false;
       }
@@ -2330,7 +2387,7 @@
         if (typeof applyCardStagger === 'function') applyCardStagger(card, idx);
         const poster = item.poster_path ? `https://image.tmdb.org/t/p/w342${item.poster_path}` : FALLBACK_POSTER;
         const year = (item.release_date || '').slice(0,4);
-        const imdbRating = typeof imdbScoreText === 'function' ? imdbScoreText(item) : null;
+        const imdbRating = (/^tt\d+$/.test(item.imdb_id || '') && typeof imdbScoreText === 'function') ? imdbScoreText(item) : null;
         const ratingBadgeClass = (item.imdb_rating || 0) >= 7.5 ? 'high' : (item.imdb_rating || 0) >= 6 ? '' : 'low';
         const rtSearchUrl = rtUrl(item.title || item.name, item._mediaType);
         const itemTitleSafe = escapeHtml(item.title || item.name || 'Untitled'); // for innerHTML string contexts only
@@ -2453,11 +2510,12 @@
       const hero = document.getElementById('tonight-hero');
       if (hero && !hero.classList.contains('hidden') && hero.dataset.tonightKey === key) {
         // Prefer the first remaining rec-card as the new visual hero candidate from pool
-        const nextFromPool = (typeof currentRecPool !== 'undefined' && currentRecPool.length)
-          ? currentRecPool[0]
-          : null;
-        if (nextFromPool && typeof writeTonightPin === 'function') {
-          writeTonightPin(nextFromPool);
+        const nextFromDisplay = (_lastRecDisplay || []).find(it => {
+          if (`${it.id}:${it._mediaType || 'movie'}` === key) return false;
+          return typeof isTonightLaneItem !== 'function' || !isTonightLaneItem(it);
+        });
+        if (nextFromDisplay && typeof writeTonightPin === 'function') {
+          writeTonightPin(nextFromDisplay);
         } else if (typeof clearTonightPin === 'function') {
           clearTonightPin(id, mt);
         }
@@ -2495,6 +2553,7 @@
       }
       let display = scored.slice(0, 12);
       if (typeof applyTonightPin === 'function') display = applyTonightPin(display, scored);
+      _lastRecDisplay = display;
       const heroItem = display.find(it => !it._outside && !it._seriesGap && it._source !== 'collection') || display[0] || null;
       const matchLabel = (item) => recMatchLabel(item, profile, poolStats);
       if (typeof renderTonightHero === 'function') {
@@ -2634,7 +2693,7 @@
         if (typeof showSkeletons === 'function') showSkeletons('recs-grid', 8);
         else grid.innerHTML = `<div class="col-span-full text-center py-8 text-sm text-zinc-500">Checking what’s on your services…</div>`;
         if (heroEl) { heroEl.classList.add('hidden'); heroEl.innerHTML = ''; }
-        scored = await filterScoredToMyServices(scored, 56);
+        scored = await filterScoredToMyServices(scored, Math.max(recVisibleLimit + 16, 56));
         if (gen !== _recomputeGen) return;
       }
 
@@ -2664,6 +2723,7 @@
         : diversifyWithFranchiseCap(scored, recVisibleLimit);
       // Keep Tonight's pick stable across recomputes until the user acts on it.
       display = applyTonightPin(display, scored);
+      _lastRecDisplay = display;
 
       // Build a label explaining why each card matched
       const { genreScores, decadeCounts, totalPos, totalDecade, genrePairScores, totalPairPos } = profile;
@@ -2823,12 +2883,9 @@
         // Async: upgrade IMDB link + fetch trailer
         const _mt2 = item._mediaType === 'tv' ? 'tv' : 'movie';
         apiFetch(`/api/tmdb/3/${_mt2}/${item.id}/external_ids`).then(ext => {
-          if (ext && ext.imdb_id) {
-            const lnk = card.querySelector(`#imdb-link-${item.id}`);
-            if (lnk) {
-              lnk.href = `https://www.imdb.com/title/${ext.imdb_id}/`;
-              lnk.title = ext.imdb_id;
-            }
+          const lnk = card.querySelector('[data-imdb-badge]');
+          if (lnk && typeof applyImdbLink === 'function') {
+            applyImdbLink(lnk, ext && ext.imdb_id, item.title || item.name || '', item);
           }
         }).catch(() => {});
         apiFetch(`/api/tmdb/3/${_mt2}/${item.id}/videos`).then(vdata => {
@@ -2959,8 +3016,7 @@
             ${overviewBlock}
             <div class="tonight-hero-why-block">
               <div class="tonight-hero-why-label">Why this for you</div>
-              <button type="button" class="tonight-hero-why why-this-btn" title="Why this recommendation?">${escapeHtml(why)}</button>
-              <div class="tonight-hero-why-strip" data-th="why-strip">${escapeHtml(why)}</div>
+              <button type="button" class="tonight-hero-why why-this-btn" data-why-base="${escapeHtml(why)}" title="Why this recommendation?">${escapeHtml(heroWhyText(why, item))}</button>
             </div>
             ${(() => {
               const tmdb = item.vote_average;
@@ -2975,10 +3031,10 @@
               : `<div class="tonight-hero-wtw-row"><span class="tonight-hero-wtw-label">Where to watch</span><div id="wtw-rec-${item.id}-${mt}" class="wtw-rec-slot tonight-hero-wtw"></div></div>`}
             <div class="tonight-active-filters" id="tonight-active-filters"></div>
             <div class="tonight-hero-actions">
-              <button type="button" class="th-primary roku-play-btn" data-th="play">Play</button>
-              <button type="button" class="th-primary" data-th="towatch">+ Queue</button>
+              <button type="button" class="th-primary roku-play-btn" data-th="play"><span class="play-on">Play</span><span class="play-off">Engine offline</span></button>
+              <button type="button" class="th-primary" data-th="towatch">Queue</button>
+              <button type="button" class="th-primary" data-th="pass">Pass</button>
               <button type="button" class="th-secondary" data-th="watched">Watched</button>
-              <button type="button" class="th-ghost" data-th="pass">Pass</button>
               <button type="button" class="th-ghost" data-th="more">⋯</button>
             </div>
             <div class="tonight-more-menu hidden" data-th-menu>
@@ -3172,8 +3228,8 @@
         paintAvailabilitySlot(item.id, mt);
       }
       saveProviderCache(cache);
-      // After WTW loads, soft re-promote a streamable Tonight pick when Watch Tonight is on
-      // (or when hero is not on services but a close runner-up is).
+      // Providers loaded. Only Watch Tonight or On my services may move the hero,
+      // and that swap does not rebuild the grid.
       if (run === _availabilityRun) {
         try { maybeRerankTonightFromAvailability(items); } catch (_) {}
       }
@@ -3181,6 +3237,9 @@
 
     let _tonightAvailRerankKey = '';
     function maybeRerankTonightFromAvailability(items) {
+      const servicesOn = typeof recServicesOnly !== 'undefined' && recServicesOnly;
+      const tonightOn = typeof watchTonightMode !== 'undefined' && watchTonightMode;
+      if (!servicesOn && !tonightOn) return;
       if (!(typeof myServices !== 'undefined' && myServices && myServices.size)) return;
       const heroEl = document.getElementById('tonight-hero');
       if (!heroEl || heroEl.classList.contains('hidden')) return;
@@ -3210,7 +3269,46 @@
       if (nextKey === pinKey || nextKey === _tonightAvailRerankKey) return;
       _tonightAvailRerankKey = nextKey;
       if (typeof writeTonightPin === 'function') writeTonightPin(next);
-      if (typeof recomputeRecommendationsDebounced === 'function') recomputeRecommendationsDebounced(200);
+      if (typeof softRefreshTonightHeroOnly === 'function') softRefreshTonightHeroOnly();
+    }
+
+    function myServicePhrase(id, mediaType) {
+      const mt = mediaType === 'tv' ? 'tv' : 'movie';
+      const key = `${id}:${mt}`;
+      if (!_availabilityByKey.has(key)) return '';
+      const data = _availabilityByKey.get(key);
+      if (!data || !Array.isArray(data.stream) || !data.stream.length) return '';
+      const labels = [];
+      const seen = new Set();
+      data.stream.forEach(n => {
+        const label = (typeof PROVIDER_NAME_TO_SERVICE !== 'undefined' && PROVIDER_NAME_TO_SERVICE[n]) || n;
+        if (!label || seen.has(label)) return;
+        seen.add(label);
+        labels.push(label);
+      });
+      const mine = (typeof myServices !== 'undefined' && myServices)
+        ? labels.filter(label => myServices.has(label))
+        : [];
+      const name = (mine[0] || labels[0] || '').trim();
+      return name ? `On ${name}` : '';
+    }
+
+    function heroWhyText(why, item) {
+      const phrase = item ? myServicePhrase(item.id, item._mediaType) : '';
+      if (!phrase) return why || '';
+      return why ? `${why} · ${phrase}` : phrase;
+    }
+
+    function refreshHeroWhyService(id, mediaType) {
+      const el = document.getElementById('tonight-hero');
+      if (!el || el.classList.contains('hidden')) return;
+      const mt = mediaType === 'tv' ? 'tv' : 'movie';
+      if ((el.dataset.tonightKey || '') !== `${id}:${mt}`) return;
+      const btn = el.querySelector('.tonight-hero-why');
+      if (!btn) return;
+      const base = btn.dataset.whyBase || '';
+      const phrase = myServicePhrase(id, mt);
+      btn.textContent = phrase ? `${base} · ${phrase}` : base;
     }
 
     function paintAvailabilitySlot(id, mediaType) {
@@ -3221,13 +3319,13 @@
       // Always paint a status (pending → services / rent / not listed). Never leave blank.
       if (typeof paintAllWtwFor === 'function') {
         paintAllWtwFor(id, mt, data === undefined ? undefined : (data || null), { compact: true });
-        return;
+      } else {
+        const slot = document.getElementById(`wtw-rec-${id}-${mt}`);
+        if (slot && typeof paintWtwBody === 'function') {
+          paintWtwBody(slot, data === undefined ? undefined : (data || null), { compact: true });
+        }
       }
-      const slot = document.getElementById(`wtw-rec-${id}-${mt}`);
-      if (!slot) return;
-      if (typeof paintWtwBody === 'function') {
-        paintWtwBody(slot, data === undefined ? undefined : (data || null), { compact: true });
-      }
+      if (data) refreshHeroWhyService(id, mt);
     }
 
     // Repaint from already-fetched data — no network. Called when the Settings service

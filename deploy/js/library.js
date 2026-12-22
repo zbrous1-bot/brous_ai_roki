@@ -3,6 +3,7 @@
     // Also syncs a bit with legacy watchlist for the old My List accordion.
 
     function saveToWatch() {
+      if (typeof noteLocalEdit === 'function') noteLocalEdit();
       Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList));
       updateLibraryCounts();
       renderToWatch();
@@ -11,6 +12,7 @@
       pushToServer(); // server sync (debounced)
     }
     function saveWatched() {
+      if (typeof noteLocalEdit === 'function') noteLocalEdit();
       Store.setItem('horror_roki_watched', JSON.stringify(watchedList));
       updateLibraryCounts();
       renderWatched();
@@ -31,11 +33,13 @@
       const wrote = hit(watchedList, 'horror_roki_watched')
         || hit(dislikedList, 'horror_roki_disliked')
         || hit(typeof notInterestedList !== 'undefined' ? notInterestedList : null, 'horror_roki_not_interested');
+      if (wrote && typeof noteLocalEdit === 'function') noteLocalEdit();
       if (wrote && typeof pushToServer === 'function') pushToServer();
       if (wrote && typeof rebuildLikedSubTastes === 'function') rebuildLikedSubTastes();
     }
 
     function saveDisliked() {
+      if (typeof noteLocalEdit === 'function') noteLocalEdit();
       Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList));
       updateLibraryCounts();
       renderDisliked();
@@ -225,6 +229,45 @@
           curatorNoteEl.textContent = 'Use your library to pick tonight.';
         }
       }
+      renderForYouNext();
+    }
+
+    function renderForYouNext() {
+      const el = document.getElementById('for-you-next');
+      if (!el) return;
+      const item = toWatchList[0];
+      if (!item) {
+        el.classList.add('hidden');
+        el.innerHTML = '';
+        return;
+      }
+      const mediaType = item._mediaType || 'movie';
+      const title = item.title || item.name || 'Untitled';
+      const year = (item.release_date || item.first_air_date || '').slice(0, 4);
+      const poster = item.poster_path ? `https://image.tmdb.org/t/p/w92${item.poster_path}` : '';
+      const titleSafe = escapeHtml(title);
+      el.classList.remove('hidden');
+      el.innerHTML = `
+        <button type="button" class="for-you-next-open" data-fyn="open">
+          ${poster
+            ? `<img src="${poster}" alt="" class="for-you-next-poster">`
+            : `<span class="for-you-next-poster for-you-next-fallback">🎬</span>`}
+          <span class="for-you-next-copy">
+            <span class="for-you-next-kicker">Next in queue</span>
+            <span class="for-you-next-title">${titleSafe}</span>
+            ${year ? `<span class="for-you-next-year">${year}</span>` : ''}
+          </span>
+        </button>
+        <button type="button" class="roku-play-btn for-you-next-play" data-fyn="play"><span class="play-on">Play</span><span class="play-off">Engine offline</span></button>`;
+      const open = el.querySelector('[data-fyn="open"]');
+      if (open) open.onclick = () => {
+        if (typeof openModal === 'function') openModal(item, { sourceEl: open }).catch(() => {});
+      };
+      const play = el.querySelector('[data-fyn="play"]');
+      if (play) play.onclick = (e) => {
+        e.stopPropagation();
+        if (typeof playOnRoku === 'function') playOnRoku(item, play);
+      };
     }
 
     function toggleTasteDropdown(e) {
@@ -359,10 +402,70 @@
       return `<div class="poster-wrap w-20 h-[120px] flex-shrink-0 loading"><img src="https://image.tmdb.org/t/p/${size}${item.poster_path}" class="w-full h-full object-cover rounded-lg shadow-lg" loading="lazy" alt="${escapeHtml(item.title || item.name || 'Untitled')} poster" onload="this.parentNode.classList.remove('loading')"></div>`;
     }
 
+    function _libKeyOf(row) { return `${row.id}:${row._mediaType || 'movie'}`; }
+    function _findLib(list, key) { return (list || []).find(w => _libKeyOf(w) === key) || null; }
+    function _hasLib(list, key) { return (list || []).some(w => _libKeyOf(w) === key); }
+    function _withoutLib(list, key) { return (list || []).filter(w => _libKeyOf(w) !== key); }
+    // A title lives on one list. `keep` is the list it is moving onto.
+    function _dropOtherLists(key, keep) {
+      const prev = {
+        toWatch: keep === 'towatch' ? null : _findLib(toWatchList, key),
+        watched: keep === 'watched' ? null : _findLib(watchedList, key),
+        disliked: keep === 'disliked' ? null : _findLib(dislikedList, key),
+        passed: keep === 'passed' ? null : _findLib(notInterestedList, key),
+      };
+      if (keep !== 'towatch') {
+        toWatchList = _withoutLib(toWatchList, key);
+        watchlist = (watchlist || []).filter(w => _libKeyOf(w) !== key);
+        try { Store.setItem('brous_watchlist', JSON.stringify(watchlist)); } catch (_) {}
+      }
+      if (keep !== 'watched') watchedList = _withoutLib(watchedList, key);
+      if (keep !== 'disliked') dislikedList = _withoutLib(dislikedList, key);
+      if (keep !== 'passed') notInterestedList = _withoutLib(notInterestedList, key);
+      watchedIds.delete(key);
+      return prev;
+    }
+    function _restorePrev(prev) {
+      if (!prev) return;
+      if (prev.toWatch && !_hasLib(toWatchList, _libKeyOf(prev.toWatch))) {
+        toWatchList.unshift(prev.toWatch);
+        saveToWatch();
+      }
+      if (prev.watched && !_hasLib(watchedList, _libKeyOf(prev.watched))) {
+        watchedList.unshift(prev.watched);
+        saveWatched();
+      }
+      if (prev.disliked && !_hasLib(dislikedList, _libKeyOf(prev.disliked))) {
+        dislikedList.unshift(prev.disliked);
+        saveDisliked();
+      }
+      if (prev.passed && !_hasLib(notInterestedList, _libKeyOf(prev.passed))) {
+        notInterestedList.unshift(prev.passed);
+        saveNotInterested();
+      }
+    }
+    function _persistTouched(prev) {
+      if (prev && prev.toWatch) saveToWatch();
+      if (prev && prev.watched) saveWatched();
+      if (prev && prev.disliked) saveDisliked();
+      if (prev && prev.passed) saveNotInterested();
+    }
+    function _persistLibraryQuiet() {
+      try {
+        Store.setItem('horror_roki_watched', JSON.stringify(watchedList));
+        Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList));
+        Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList));
+        Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList));
+        Store.setItem('brous_watchlist', JSON.stringify(watchlist));
+      } catch (_) {}
+      if (typeof noteLocalEdit === 'function') noteLocalEdit();
+    }
+
     function addToToWatch(item) {
       const key = `${item.id}:${item._mediaType || 'movie'}`;
       const exists = toWatchList.some(w => `${w.id}:${w._mediaType||'movie'}` === key);
       if (exists) return;
+      const prev = _dropOtherLists(key, 'towatch');
       const rec = {
         id: item.id,
         title: item.title || item.name,
@@ -385,6 +488,7 @@
         watchedIds.add(key);
       }
       saveToWatch();
+      _persistTouched(prev);
       const mediaType = item._mediaType || 'movie';
       const title = item.title || item.name || 'Title';
       if (typeof clearTonightPin === 'function') clearTonightPin(item.id, mediaType);
@@ -405,6 +509,7 @@
         actionLabel: 'Undo',
         onAction: () => {
           removeFromToWatch(item.id, mediaType);
+          _restorePrev(prev);
           if (typeof reverseFlyFromQueue === 'function') reverseFlyFromQueue(item);
         },
       });
@@ -413,17 +518,12 @@
       if (typeof refreshProductChrome === 'function') refreshProductChrome();
     }
 
-    function addToWatched(item, rating = null) {
+    function addToWatched(item, rating = null, opts) {
+      const silent = !!(opts && opts.silent);
       const key = `${item.id}:${item._mediaType || 'movie'}`;
       // Snapshot for undo (re-queue if it was only moved from To Watch)
-      const prevToWatch = toWatchList.find(w => `${w.id}:${w._mediaType||'movie'}` === key);
       const prevWatched = watchedList.find(w => `${w.id}:${w._mediaType||'movie'}` === key);
-
-      // remove from to watch / quick list first (the "disappear" fix)
-      toWatchList = toWatchList.filter(w => `${w.id}:${w._mediaType||'movie'}` !== key);
-      watchlist = watchlist.filter(w => !(w.id === item.id && (w._mediaType||'movie') === (item._mediaType||'movie')));
-      Store.setItem('brous_watchlist', JSON.stringify(watchlist));
-      watchedIds.delete(key);
+      const prev = _dropOtherLists(key, 'watched');
 
       const existsIdx = watchedList.findIndex(w => `${w.id}:${w._mediaType||'movie'}` === key);
       const rec = {
@@ -435,7 +535,12 @@
         _ts: Date.now() // real timestamp for recency-decay scoring (buildTasteProfile); falls back to list-index decay for older entries without it
       };
       if (existsIdx >= 0) watchedList[existsIdx] = rec; else watchedList.unshift(rec);
+      if (silent) {
+        _persistLibraryQuiet();
+        return;
+      }
       saveWatched();
+      _persistTouched(prev);
       if (rating && rating <= 3 && typeof learnPassNeighborhood === 'function') {
         learnPassNeighborhood(rec, rating <= 2 ? 2.2 : 1.5);
       } else if (rating && rating >= 4 && typeof stampTitleFacts === 'function') {
@@ -451,17 +556,11 @@
         actionLabel: 'Undo',
         onAction: () => {
           removeFromWatched(item.id, item._mediaType || 'movie');
-          if (prevToWatch) {
-            // put back on queue if it came from there
-            if (!toWatchList.some(w => `${w.id}:${w._mediaType||'movie'}` === key)) {
-              toWatchList.unshift(prevToWatch);
-              saveToWatch();
-            }
-          } else if (prevWatched) {
-            // restore previous rating entry
+          if (prevWatched && !_hasLib(watchedList, key)) {
             watchedList.unshift(prevWatched);
             saveWatched();
           }
+          _restorePrev(prev);
           if (typeof recomputeRecommendations === 'function') recomputeRecommendations();
         },
       });
@@ -475,23 +574,20 @@
         poster_path: item.poster_path, release_date: item.release_date || item.first_air_date,
         vote_average: item.vote_average, genre_ids: item.genre_ids || []
       };
-      toWatchList = toWatchList.filter(w => `${w.id}:${w._mediaType||'movie'}` !== key);
-      watchlist = watchlist.filter(w => !(w.id === item.id && (w._mediaType||'movie') === (item._mediaType||'movie')));
-      Store.setItem('brous_watchlist', JSON.stringify(watchlist));
-      watchedIds.delete(key);
-
+      const prev = _dropOtherLists(key, 'disliked');
       const exists = dislikedList.some(d => `${d.id}:${d._mediaType||'movie'}` === key);
       if (!exists) {
         dislikedList.unshift(snapshot);
       }
       saveDisliked();
+      _persistTouched(prev);
       if (typeof learnPassNeighborhood === 'function') learnPassNeighborhood(snapshot, 1.8);
-      saveToWatch();
       if (typeof clearTonightPin === 'function') clearTonightPin(item.id, item._mediaType || 'movie');
       showToast('Added to Disliked', 'success', {
         actionLabel: 'Undo',
         onAction: () => {
           removeFromDisliked(item.id, item._mediaType || 'movie');
+          _restorePrev(prev);
           if (typeof recomputeRecommendations === 'function') recomputeRecommendations();
         },
       });
@@ -526,19 +622,13 @@
         poster_path: item.poster_path, release_date: item.release_date || item.first_air_date,
         vote_average: item.vote_average, genre_ids: item.genre_ids || []
       };
+      const prev = _dropOtherLists(key, 'passed');
       const exists = notInterestedList.some(d => `${d.id}:${d._mediaType||'movie'}` === key);
       if (!exists) {
         notInterestedList.unshift(snapshot);
       }
-      const wasQueued = toWatchList.some(w => `${w.id}:${w._mediaType||'movie'}` === key);
-      if (wasQueued) {
-        toWatchList = toWatchList.filter(w => `${w.id}:${w._mediaType||'movie'}` !== key);
-        watchlist = watchlist.filter(w => !(w.id === item.id && (w._mediaType||'movie') === (item._mediaType||'movie')));
-        try { Store.setItem('brous_watchlist', JSON.stringify(watchlist)); } catch (_) {}
-        watchedIds.delete(key);
-        saveToWatch();
-      }
       saveNotInterested();
+      _persistTouched(prev);
       if (typeof learnPassNeighborhood === 'function') learnPassNeighborhood(snapshot, 1.1);
       if (typeof clearTonightPin === 'function') clearTonightPin(item.id, item._mediaType || 'movie');
       showToast('Passed — films like it rank lower', 'success', {
@@ -547,6 +637,7 @@
           notInterestedList = notInterestedList.filter(d => `${d.id}:${d._mediaType||'movie'}` !== key);
           if (typeof saveNotInterested === 'function') saveNotInterested();
           else Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList));
+          _restorePrev(prev);
           if (typeof updateLibraryCounts === 'function') updateLibraryCounts();
           if (typeof recomputeRecommendations === 'function') recomputeRecommendations();
         },
@@ -555,6 +646,7 @@
     }
 
     function saveNotInterested() {
+      if (typeof noteLocalEdit === 'function') noteLocalEdit();
       Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList));
       updateLibraryCounts();
       renderNotInterested();

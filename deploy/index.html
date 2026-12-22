@@ -146,15 +146,29 @@
         </div>
       </div>
 
-      <!-- Recommended for you. The pick and the two lanes come first.
-           Movies / TV, services, density, and genre live in the ⋯ menu.
-           The buttons stay in the page so the existing toggle code can find them. -->
+      <!-- Tonight's pick comes first. Genre, Movies/TV, and On my services sit under it. -->
     <div id="section-recs"></div>
     <div id="pool-progress" class="pool-progress hidden" aria-live="polite"></div>
+    <div id="for-you-next" class="for-you-next hidden" aria-live="polite"></div>
+    <div id="tonight-hero" class="tonight-hero hidden" aria-live="polite"></div>
     <div class="recs-genre-bar" id="recs-genre-bar">
       <div id="recs-genre-chips" class="recs-genre-row" role="group" aria-label="Filter by genre"></div>
+      <div id="recs-filter-wrap" class="recs-filter-source">
+        <div class="flex items-center gap-2 flex-wrap">
+          <button id="rec-media-all" onclick="setRecMediaFilter('all')" class="text-xs px-3 py-1.5 rounded-full border transition-all filter-chip">All</button>
+          <button id="rec-media-movie" onclick="setRecMediaFilter('movie')" class="text-xs px-3 py-1.5 rounded-full border transition-all type-toggle-active">Movies</button>
+          <button id="rec-media-tv" onclick="setRecMediaFilter('tv')" class="text-xs px-3 py-1.5 rounded-full border transition-all filter-chip">TV</button>
+          <button id="rec-services-toggle" onclick="toggleRecServicesOnly()" type="button"
+                  class="text-xs px-3 py-1.5 rounded-full border transition-all filter-chip"
+                  title="Only show titles streaming on services you selected in Settings"
+                  aria-pressed="false">On my services</button>
+          <div class="density-toggle" role="group" aria-label="Poster density">
+            <button type="button" id="density-3" class="density-btn" onclick="setRecDensity(3)" title="Larger posters">3</button>
+            <button type="button" id="density-4" class="density-btn density-btn-active" onclick="setRecDensity(4)" title="More posters">4</button>
+          </div>
+        </div>
+      </div>
     </div>
-    <div id="tonight-hero" class="tonight-hero hidden" aria-live="polite"></div>
     <div id="series-gap-row" class="rec-lane hidden" aria-label="Finish the series"></div>
     <div id="outside-taste-row" class="rec-lane hidden" aria-label="Outside the usual"></div>
     <div id="home-insight-strip" class="home-insight-strip hidden">
@@ -172,22 +186,6 @@
                   class="text-[11px] px-3 py-1.5 rounded-3xl bg-zinc-800 border border-zinc-700 text-zinc-300 hover:bg-zinc-700 active:bg-zinc-600 transition-colors pool-btn">⋯</button>
         </div>
       </div>
-      <div id="recs-filter-wrap" class="recs-filter-source" hidden>
-        <div class="flex items-center gap-2 flex-wrap">
-          <button id="rec-media-all" onclick="setRecMediaFilter('all')" class="text-xs px-3 py-1.5 rounded-full border transition-all filter-chip">All</button>
-          <button id="rec-media-movie" onclick="setRecMediaFilter('movie')" class="text-xs px-3 py-1.5 rounded-full border transition-all type-toggle-active">Movies</button>
-          <button id="rec-media-tv" onclick="setRecMediaFilter('tv')" class="text-xs px-3 py-1.5 rounded-full border transition-all filter-chip">TV</button>
-          <button id="rec-services-toggle" onclick="toggleRecServicesOnly()" type="button"
-                  class="text-xs px-3 py-1.5 rounded-full border transition-all filter-chip"
-                  title="Only show titles streaming on services you selected in Settings"
-                  aria-pressed="false">On my services</button>
-          <div class="density-toggle" role="group" aria-label="Poster density">
-            <button type="button" id="density-3" class="density-btn" onclick="setRecDensity(3)" title="Larger posters">3</button>
-            <button type="button" id="density-4" class="density-btn density-btn-active" onclick="setRecDensity(4)" title="More posters">4</button>
-          </div>
-        </div>
-      </div>
-
       <div id="recs-grid" class="grid recs-grid gap-3 sm:gap-4" data-density="4">
         <!-- Populated by recomputeRecommendations() -->
       </div>
@@ -391,7 +389,7 @@
                     style="background:linear-gradient(135deg,#b91c1c,#7f1d1d);color:#fff;box-shadow:0 2px 12px rgba(185,28,28,0.35);">Send</button>
           </div>
           <div class="flex flex-wrap gap-1 mt-2" id="curator-quick-replies"></div>
-          <div id="curator-status" class="text-[11px] mt-1.5 px-0.5">Grounded in your watched library • history kept until cleared</div>
+          <div id="curator-status" class="text-[11px] mt-1.5 px-0.5">Ask for a pick</div>
         </div>
       </div>
     </div><!-- /panel-curator -->
@@ -406,18 +404,20 @@
       <div class="library-tools">
         <div class="relative flex-1">
           <span style="position:absolute;left:10px;top:50%;transform:translateY(-50%);color:#71717a;font-size:12px;pointer-events:none;">🔍</span>
-          <input id="library-search" type="search" placeholder="Search this list…" autocomplete="off"
+          <input id="library-search" type="search" placeholder="Search your library" autocomplete="off"
             oninput="onLibrarySearch()"
             class="w-full bg-zinc-900 border border-zinc-700 rounded-2xl pl-8 pr-3 py-2 text-sm text-white outline-none focus:border-indigo-400" />
         </div>
         <select id="library-sort" onchange="onLibrarySort()"
           class="bg-zinc-900 border border-zinc-700 rounded-2xl px-3 py-2 text-sm text-white outline-none focus:border-indigo-400">
           <option value="added">Recently added</option>
+          <option value="recent">Recently rated</option>
           <option value="rating">Rating (high→low)</option>
           <option value="title">Title (A→Z)</option>
           <option value="year">Year (new→old)</option>
         </select>
       </div>
+      <div id="library-search-hits" class="library-search-hits hidden" aria-live="polite"></div>
 
       <!-- Sub-tabs: To Watch / Watched / Disliked -->
       <div id="personal-tabs-bar" class="flex items-center flex-nowrap bg-zinc-900 border border-zinc-700 rounded-t-2xl text-sm p-1" style="-webkit-overflow-scrolling:touch;">
@@ -441,7 +441,10 @@
         <div id="pane-watched" class="personal-pane hidden">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5 px-0.5">
             <div class="text-xs font-medium text-zinc-400">Watched library <span class="text-zinc-600 font-normal">(drives recommendations)</span></div>
-            <button type="button" onclick="showSettings('data')" class="text-[10px] px-2.5 py-1 rounded-full bg-zinc-800 border border-zinc-700 text-zinc-300 hover:bg-zinc-700">Import Letterboxd</button>
+            <div class="flex gap-1.5">
+              <button type="button" id="watched-layout-btn" onclick="toggleWatchedLayout()" class="text-[10px] px-2.5 py-1 rounded-full bg-zinc-800 border border-zinc-700 text-zinc-300 hover:bg-zinc-700">Posters</button>
+              <button type="button" onclick="showSettings('data')" class="text-[10px] px-2.5 py-1 rounded-full bg-zinc-800 border border-zinc-700 text-zinc-300 hover:bg-zinc-700">Import Letterboxd</button>
+            </div>
           </div>
           <div id="watched-content" class="grid grid-cols-2 sm:grid-cols-3 gap-3 overflow-auto" style="max-height:calc(100vh - 300px);"></div>
         </div>
@@ -480,6 +483,22 @@
 
           <!-- STREAMING -->
           <div class="settings-panel" id="settings-panel-streaming">
+            <div class="rounded-2xl border border-zinc-700 bg-zinc-950/40 p-4 mb-4">
+              <div class="text-sm font-semibold text-zinc-200 mb-1">API password</div>
+              <div class="text-[11px] text-zinc-500 mb-3">Matches the Worker <code class="text-zinc-400">PASSWORD</code> secret. Needed for cloud sync and the Curator.</div>
+              <div id="settings-pass-status" class="text-[11px] text-zinc-500 mb-2">Not set for this browser.</div>
+              <button type="button" id="settings-pass-btn" onclick="managePassword()" class="w-full py-2.5 rounded-xl bg-zinc-800 border border-zinc-700 text-sm text-white font-semibold">Set or change password</button>
+            </div>
+            <div class="rounded-2xl border border-indigo-500/40 bg-indigo-950/40 p-4 mb-5">
+              <div class="font-semibold text-indigo-200 text-sm mb-1">Cloud sync</div>
+              <div class="text-[11px] text-indigo-400/90 mb-3">Optional shared library across devices.</div>
+              <div id="settings-sync-status" class="text-[11px] text-zinc-500 mb-3">Cloud sync is ready.</div>
+              <div class="flex gap-2">
+                <button id="settings-cloud-save" class="flex-1 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-sm font-semibold">Save to cloud</button>
+                <button id="settings-cloud-load" class="flex-1 py-2.5 rounded-xl bg-indigo-700 hover:bg-indigo-600 text-white text-sm font-semibold">Load from cloud</button>
+              </div>
+              <div id="settings-cloud-status" class="text-[11px] mt-2 text-center text-zinc-500"></div>
+            </div>
             <div class="text-sm font-semibold text-zinc-200 mb-1">My streaming services</div>
             <div class="text-[11px] text-zinc-500 mb-3">Used on For You cards and the “On my services” filter.</div>
             <div id="settings-services" class="flex flex-wrap gap-1.5"></div>
@@ -532,6 +551,7 @@
               <input type="file" id="settings-letterboxd-file" accept=".csv,text/csv" class="w-full text-xs text-zinc-400 mb-2">
               <button type="button" id="settings-letterboxd-btn" class="w-full py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-sm font-semibold">Import CSV</button>
               <div id="settings-letterboxd-status" class="text-[11px] mt-2 text-zinc-500"></div>
+              <button type="button" id="settings-letterboxd-undo" class="hidden mt-2 w-full py-2 rounded-xl bg-zinc-800 border border-zinc-700 text-sm text-white" onclick="undoLetterboxdImport()">Undo this import</button>
             </div>
             <div class="text-sm font-semibold text-zinc-200 mb-1">Backup</div>
             <div class="text-[11px] text-zinc-500 mb-2">Your library stays on this device unless you sync or export.</div>
@@ -541,7 +561,7 @@
               <input type="file" id="settings-import-file" accept=".json" class="flex-1 text-xs text-zinc-400">
               <button id="settings-import-btn" class="px-3 py-1.5 rounded-xl bg-zinc-700 text-sm text-white">Import</button>
             </div>
-            <div id="settings-data-note" class="text-[11px] mt-3 text-zinc-600">Cloud sync is optional — use the Advanced tab.</div>
+            <div id="settings-data-note" class="text-[11px] mt-3 text-zinc-600">Cloud sync and the password are on the Streaming tab.</div>
           </div>
 
           <!-- ADVANCED (was Access) -->
@@ -552,22 +572,7 @@
               <button type="button" onclick="runTasteEval()" class="w-full py-2 rounded-xl bg-zinc-800 border border-zinc-700 text-sm text-white">Run eval</button>
               <div id="settings-eval-result" class="text-[11px] mt-2 text-zinc-500"></div>
             </div>
-            <div class="rounded-2xl border border-zinc-700 bg-zinc-950/40 p-4 mb-4">
-              <div class="text-sm font-semibold text-zinc-200 mb-1">API password</div>
-              <div class="text-[11px] text-zinc-500 mb-3">Matches the Worker <code class="text-zinc-400">PASSWORD</code> secret. Needed for cloud sync (and Curator when enabled).</div>
-              <div id="settings-pass-status" class="text-[11px] text-zinc-500 mb-2">Not set for this browser.</div>
-              <button type="button" id="settings-pass-btn" onclick="managePassword()" class="w-full py-2.5 rounded-xl bg-zinc-800 border border-zinc-700 text-sm text-white font-semibold">Set or change password</button>
-            </div>
-            <div class="rounded-2xl border border-indigo-500/40 bg-indigo-950/40 p-4">
-              <div class="font-semibold text-indigo-200 text-sm mb-1">Cloud sync</div>
-              <div class="text-[11px] text-indigo-400/90 mb-3">Optional shared library across devices.</div>
-              <div id="settings-sync-status" class="text-[11px] text-zinc-500 mb-3">Cloud sync is ready.</div>
-              <div class="flex gap-2">
-                <button id="settings-cloud-save" class="flex-1 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-sm font-semibold">Save to cloud</button>
-                <button id="settings-cloud-load" class="flex-1 py-2.5 rounded-xl bg-indigo-700 hover:bg-indigo-600 text-white text-sm font-semibold">Load from cloud</button>
-              </div>
-              <div id="settings-cloud-status" class="text-[11px] mt-2 text-center text-zinc-500"></div>
-            </div>
+            <div class="text-[11px] text-zinc-500">The password and cloud sync are on the Streaming tab.</div>
           </div>
         </div>
       </div>

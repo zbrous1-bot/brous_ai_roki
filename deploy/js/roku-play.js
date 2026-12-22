@@ -43,28 +43,41 @@ function streamEngineUrls() {
   return [...new Set([savedEngineUrl(), STREAM_ENGINE_LOCAL].filter(Boolean))];
 }
 
+function isEngineUnreachable(err) {
+  return err instanceof TypeError || (err && err.name === "AbortError");
+}
+
+async function probeEngine(base) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 800);
+  try {
+    const res = await fetch(base + "/api/max", { signal: ctrl.signal });
+    return !!res.ok;
+  } catch (_) {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function findStreamEngine() {
-  if (streamEngineBase) return streamEngineBase;
+  const cached = streamEngineBase;
+  if (cached) {
+    if (await probeEngine(cached)) return cached;
+    streamEngineBase = "";
+  }
   for (const base of streamEngineUrls()) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 800);
-    try {
-      const res = await fetch(base + "/api/max", { signal: ctrl.signal });
-      if (res.ok) {
-        streamEngineBase = base;
-        return base;
-      }
-    } catch (_) {
-      /* not here, try the next address */
-    } finally {
-      clearTimeout(timer);
+    if (base === cached) continue;
+    if (await probeEngine(base)) {
+      streamEngineBase = base;
+      return base;
     }
   }
   throw new Error("Streaming Engine is not reachable directly");
 }
 
 // Calls to this site's own /api (Worker) with the shared password. Deliberately not
-// apiFetch(): that wipes the saved password on any 401, which a Play check shouldn't do.
+// apiFetch(): a Play 401 should ask for the password in its own words.
 async function playApi(path, options = {}) {
   const base = (typeof apiBase === "string" ? apiBase : "").replace(/\/+$/, "");
   const headers = typeof getAuthHeaders === "function" ? { ...getAuthHeaders() } : {};
@@ -109,15 +122,36 @@ async function playViaQueue(payload) {
   throw new Error("Timed out waiting for your Mac. Is the Streaming Engine running?");
 }
 
+const PLAY_LAUNCH_MODES = new Set(["direct", "max-open", "search"]);
+
 async function playDirect(base, payload) {
-  const res = await fetch(base + "/api/play-title", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || "Could not start it");
-  return data.message || "Started";
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
+  try {
+    const res = await fetch(base + "/api/play-title", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || data.message || "Could not start it");
+    if (data.ok === false || (data.mode && !PLAY_LAUNCH_MODES.has(data.mode))) {
+      const err = new Error(data.error || data.message || "Playback did not start");
+      err.engineRefused = true;
+      throw err;
+    }
+    return data.message || "Started";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function setPlayButtonLabel(button, label) {
+  if (!button) return;
+  const on = button.querySelector(".play-on");
+  if (on) on.textContent = label;
+  else button.textContent = label;
 }
 
 async function playOnRoku(item, button) {
@@ -130,10 +164,14 @@ async function playOnRoku(item, button) {
     mediaType: item._mediaType === "tv" ? "tv" : "movie",
     services: engineServiceIds(),
   };
-  const previous = button ? button.textContent : "";
   if (button) {
     button.disabled = true;
-    button.textContent = "Starting…";
+    button.classList.add("play-busy");
+    if (!button.dataset.playLabel) {
+      const on = button.querySelector(".play-on");
+      button.dataset.playLabel = (on ? on.textContent : button.textContent) || "Play";
+    }
+    setPlayButtonLabel(button, "Starting…");
   }
   try {
     let message;
@@ -142,9 +180,10 @@ async function playOnRoku(item, button) {
       try {
         message = await playDirect(base, payload);
       } catch (err) {
-        // The engine answered with an error: report it. Only a network failure (engine
-        // went away) falls back to the queue, so a title is never started twice.
-        if (!(err instanceof TypeError)) throw err;
+        // The engine answered (including "nothing was sent"): report it and do not
+        // queue a second start. A timeout or a dead socket falls through to the queue.
+        if (err && err.engineRefused) throw err;
+        if (!isEngineUnreachable(err)) throw err;
         streamEngineBase = "";
         message = await playViaQueue(payload);
       }
@@ -157,7 +196,8 @@ async function playOnRoku(item, button) {
   } finally {
     if (button) {
       button.disabled = false;
-      button.textContent = previous || "Play";
+      button.classList.remove("play-busy");
+      setPlayButtonLabel(button, button.dataset.playLabel || "Play");
     }
   }
 }
@@ -169,14 +209,14 @@ function playOnRokuFromQueue(id, mediaType, button) {
   if (item) playOnRoku(item, button);
 }
 
-// ---- Is an engine reachable? Play buttons are hidden until it is. ----
+// ---- Is an engine reachable? Play stays visible and says "Engine offline" until one is. ----
 function setEngineOnline(online) {
   document.body.classList.toggle("engine-offline", !online);
   const el = document.getElementById("settings-engine-status");
   if (el) {
     el.textContent = online
       ? "Streaming Engine is online."
-      : "Streaming Engine not detected. Start it on your Mac (and add its worker.json) to get Play buttons.";
+      : "Streaming Engine offline. Play stays available and tries again when the Mac is on the network.";
     el.style.color = online ? "#6ee7b7" : "";
   }
 }

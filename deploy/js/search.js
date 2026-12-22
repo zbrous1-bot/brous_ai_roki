@@ -173,7 +173,7 @@ function isCloseNameMatch(query, name) {
         if (myGen !== _searchGen) return;
 
         if (searchData.success === false) {
-          container.innerHTML = `<div class="text-center py-6 text-red-400">TMDB error: ${searchData.status_message}</div>`;
+          container.innerHTML = `<div class="text-center py-6 text-red-400">TMDB error: ${escapeHtml(searchData.status_message || '')}</div>`;
           return;
         }
 
@@ -192,7 +192,12 @@ function isCloseNameMatch(query, name) {
           // searchPersonCredits' comment), so 20 alone still missed real titles.
           top = personResult.items.slice(0, 40);
         } else if (searchData.results?.length) {
-          const directMatches = tagMedia(searchData.results, searchEndpoint).slice(0, 10);
+          const directMatches = searchBoth
+            ? interleaveSearchHits(
+                tagMedia((titleResults[0] && titleResults[0].results) || [], 'movie'),
+                tagMedia((titleResults[1] && titleResults[1].results) || [], 'tv'),
+                8)
+            : tagMedia(searchData.results, searchEndpoint).slice(0, 10);
 
           // Broaden the search: pull titles similar to the best match so the user
           // sees related films in the same vein, not just exact-name results.
@@ -209,10 +214,12 @@ function isCloseNameMatch(query, name) {
             } catch (e) { /* similar is best-effort */ }
           }
 
-          // Merge direct matches (first, most relevant) + similar, dedupe by id
+          // Merge direct matches (first, most relevant) + similar.
+          // Movie and TV ids are separate namespaces and do overlap.
           const seenIds = new Set();
           for (const it of [...directMatches, ...similar]) {
-            if (it && it.id && !seenIds.has(it.id)) { seenIds.add(it.id); top.push(it); }
+            const dedupeKey = `${it && it.id}:${(it && it._mediaType) || 'movie'}`;
+            if (it && it.id != null && !seenIds.has(dedupeKey)) { seenIds.add(dedupeKey); top.push(it); }
             if (top.length >= 20) break;
           }
         }
@@ -228,7 +235,8 @@ function isCloseNameMatch(query, name) {
               const directMatches = tagMedia(otherData.results, otherEndpoint).slice(0, 12);
               const seenIds = new Set();
               for (const it of directMatches) {
-                if (it && it.id && !seenIds.has(it.id)) { seenIds.add(it.id); top.push(it); }
+                const dedupeKey = `${it && it.id}:${(it && it._mediaType) || 'movie'}`;
+                if (it && it.id != null && !seenIds.has(dedupeKey)) { seenIds.add(dedupeKey); top.push(it); }
               }
             }
           } catch (_) { /* other-type search is best-effort */ }
@@ -295,15 +303,12 @@ function isCloseNameMatch(query, name) {
           displayMsg = 'Password required or incorrect. Set it in Settings → Advanced.';
         } else if (e.details && e.details.error) {
           displayMsg = e.details.error;
-          if (e.details.availableSecrets) {
-            displayMsg += ' | Available matching secrets: ' + JSON.stringify(e.details.availableSecrets);
-          }
         } else if (e.message) {
           displayMsg = e.message;
         } else {
           displayMsg = 'Error fetching data. Check the password in Settings → Advanced, or your connection.';
         }
-        container.innerHTML = `<div class="text-center py-6 text-red-400">${displayMsg}</div>`;
+        container.innerHTML = `<div class="text-center py-6 text-red-400">${escapeHtml(displayMsg)}</div>`;
       }
     }
 
@@ -508,8 +513,8 @@ function setCuratorPrompt(q) {
           +       (year ? ('<span>' + year + '</span>') : '')
           +       (tmdb ? ('<span class="rating-badge ' + ratingClass + '">★ ' + tmdb + '</span>') : '')
           +     '</div>'
-          +     (overview ? ('<p class="browse-card-overview">' + overview + '</p>') : '')
           +     wtwHtml
+          +     (overview ? ('<p class="browse-card-overview">' + overview + '</p>') : '')
           +     '<div class="browse-card-actions"></div>'
           +   '</div>'
           + '</div>';
@@ -648,7 +653,18 @@ function setCuratorPrompt(q) {
         + '<span class="browse-jw" title="Streaming availability data by JustWatch">JustWatch</span></div>';
     }
 
+    function interleaveSearchHits(movies, shows, perType) {
+      const out = [];
+      const n = Math.min(perType, Math.max(movies.length, shows.length));
+      for (let i = 0; i < n; i++) {
+        if (movies[i]) out.push(movies[i]);
+        if (shows[i]) out.push(shows[i]);
+      }
+      return out;
+    }
+
     function clearBrowseSearch() {
+      _searchGen++;
       const input = document.getElementById('search-input');
       if (input) input.value = '';
       const clearBtn = document.getElementById('search-clear-btn');

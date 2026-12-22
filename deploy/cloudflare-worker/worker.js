@@ -57,6 +57,15 @@ export default {
     // === 2. Generic TMDB Proxy ===
     if (pathname.startsWith('/api/tmdb/')) {
       const tmdbPath = pathname.replace('/api/tmdb', ''); // e.g. /3/discover/movie?...
+      // Catalog reads only. The token stays on the worker, and write/account routes are not part of the app.
+      const tmdbAllowed = /^\/3\/(movie|tv|search|discover|trending|person|collection|genre|find|configuration)(\/|$)/.test(tmdbPath)
+        && !tmdbPath.includes('..') && !tmdbPath.includes('@') && !tmdbPath.includes('\\');
+      if (request.method !== 'GET' || !tmdbAllowed) {
+        return jsonError('TMDB path not allowed', 403, request);
+      }
+      if (await isTmdbRateLimited(request, env)) {
+        return jsonError('Too many catalog requests. Try again in a minute.', 429, request);
+      }
       const tmdbUrl = new URL(`https://api.themoviedb.org${tmdbPath}${url.search}`);
 
       const headers = {
@@ -107,9 +116,9 @@ export default {
       // "Failed to fetch" and which hangs the client UI.
       async function fetchTmdb() {
         const resp = await fetch(tmdbUrl.toString(), {
-          method: request.method,
+          method: 'GET',
           headers,
-          body: request.body,
+          redirect: 'manual',
           cf: cacheTtl > 0 ? { cacheTtl, cacheEverything: true } : { cacheTtl: 0 },
         });
         const text = await resp.text();
@@ -225,17 +234,36 @@ export default {
         return jsonError('XAI_TOKEN secret not configured (Curator requires it in Worker env)', 500, request);
       }
 
+      if (await isLlmRateLimited(request, env)) {
+        return jsonError('Too many Curator requests. Try again in a few minutes.', 429, request);
+      }
+      const llmBytes = request.headers.get('content-length');
+      if (llmBytes && Number(llmBytes) > 300000) {
+        return jsonError('Curator request is too large', 413, request);
+      }
       let body;
       try {
         body = await request.json();
       } catch (e) {
         return jsonError('Invalid JSON in request body', 400, request);
       }
+      if (JSON.stringify(body).length > 300000) {
+        return jsonError('Curator request is too large', 413, request);
+      }
 
       // Never trust/forward any key from client
       delete body.api_key;
       delete body.key;
       delete body.openai_api_key;
+      if (typeof body.model !== 'string' || !/^grok[a-z0-9._-]{0,48}$/i.test(body.model)) {
+        body.model = 'grok-4.3';
+      }
+      const maxTokens = Number(body.max_tokens);
+      body.max_tokens = Math.min(4000, Math.max(1, Number.isFinite(maxTokens) ? maxTokens : 2000));
+      if (Array.isArray(body.messages) && body.messages.length > 24) {
+        body.messages = body.messages.slice(-24);
+      }
+      await recordLlmCall(request, env);
 
       // Default to xAI endpoint (supports other OpenAI-compat if you extend worker with more secrets + routing)
       const llmUrl = 'https://api.x.ai/v1/chat/completions';
@@ -336,13 +364,28 @@ export default {
 
       if (request.method === 'GET') {
         const data = await env.DATA_KV.get(DATA_KEY, { type: 'json' }) || {};
+        const meta = await env.DATA_KV.get(DATA_KEY + '_meta', { type: 'json' });
+        if (meta && meta.saved_at) data.saved_at = meta.saved_at;
         return jsonResponse(data, 200, request);
       }
 
       if (request.method === 'POST') {
+        const postedBytes = request.headers.get('content-length');
+        if (postedBytes && Number(postedBytes) > 8000000) {
+          return jsonError('Library payload is too large', 413, request);
+        }
         let payload;
         try { payload = await request.json(); } catch (e) {
           return jsonError('Invalid JSON payload', 400, request);
+        }
+        const listKeys = ['watched', 'to_watch', 'disliked', 'not_interested'];
+        for (const key of listKeys) {
+          if (payload[key] == null) continue;
+          if (!Array.isArray(payload[key])) return jsonError('Library lists must be arrays', 400, request);
+          if (payload[key].length > 20000) return jsonError('Library list is too long', 413, request);
+        }
+        if (JSON.stringify(payload).length > 8000000) {
+          return jsonError('Library payload is too large', 413, request);
         }
 
         // Stale-write guard (optimistic concurrency): the client must tell us which
@@ -488,6 +531,44 @@ async function isRateLimited(request, env) {
   } catch (e) {
     return false; // KV read failure shouldn't lock everyone out
   }
+}
+
+const TMDB_RATE_MAX = 800;
+const TMDB_RATE_WINDOW = 60;
+const LLM_RATE_MAX = 40;
+const LLM_RATE_WINDOW = 300;
+
+async function bumpCounter(request, env, prefix, max, windowSeconds) {
+  if (!env.DATA_KV) return false;
+  try {
+    const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+    const key = `${prefix}_${ip}`;
+    const record = await env.DATA_KV.get(key, { type: 'json' });
+    const count = (record && record.count || 0) + 1;
+    await env.DATA_KV.put(key, JSON.stringify({ count }), { expirationTtl: windowSeconds });
+    return count > max;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function isTmdbRateLimited(request, env) {
+  return bumpCounter(request, env, 'tmdblimit', TMDB_RATE_MAX, TMDB_RATE_WINDOW);
+}
+
+async function isLlmRateLimited(request, env) {
+  if (!env.DATA_KV) return false;
+  try {
+    const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+    const record = await env.DATA_KV.get(`llmlimit_${ip}`, { type: 'json' });
+    return !!(record && record.count >= LLM_RATE_MAX);
+  } catch (e) {
+    return false;
+  }
+}
+
+async function recordLlmCall(request, env) {
+  await bumpCounter(request, env, 'llmlimit', LLM_RATE_MAX, LLM_RATE_WINDOW);
 }
 
 async function recordFailedAttempt(request, env) {

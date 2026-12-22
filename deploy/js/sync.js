@@ -7,7 +7,21 @@
     // Data shape is the same as the existing backup JSON.
 
     let _syncTimeout = null;
-    let _lastServerSyncedAt = null; // server's synced_at as of our last successful pull — used to detect stale writes
+    // Bumped on profile switch so a pull that started for the previous person
+    // cannot write its body into the person who is active when the response arrives.
+    let _syncEpoch = 0;
+    // Bumped on every local library edit. A pull that overlaps an edit merges
+    // instead of treating the server copy as authoritative.
+    let _libraryRev = 0;
+    let _pullDiverged = false;
+    const _syncStateByProfile = Object.create(null);
+    function bumpSyncEpoch() { _syncEpoch++; }
+    function noteLocalEdit() { _libraryRev++; }
+    function _getSyncState(profileId) {
+      const id = profileId || Store.getProfile();
+      if (!_syncStateByProfile[id]) _syncStateByProfile[id] = { savedAt: null, baseline: null };
+      return _syncStateByProfile[id];
+    }
 
     // Relative — /api/* is now served on this same domain via Pages Functions
     // (deploy/functions/api/[[path]].js), so no separate Worker origin is needed.
@@ -57,39 +71,67 @@
     }
 
     // Snapshot of list contents from the last point where local state was known to
-    // match the server exactly (right after a clean push or pull). Used by
-    // _mergeItemLists to tell "this item is genuinely new from another device" apart
-    // from "I deliberately removed/moved this item locally and the server just
-    // hasn't heard about it yet" — without it, a plain union merge resurrects any
-    // local removal that loses a write race (e.g. a 409 conflict mid-delete).
-    let _syncBaseline = null; // { watched, to_watch, disliked, not_interested } — each a Set of "id:mediaType" keys
+    // match the server exactly (right after a clean push or a pull that did not
+    // have to keep local-only edits). Used by _mergeItemLists to tell "this item
+    // is genuinely new from another device" apart from "I deliberately removed
+    // this item locally and the server just hasn't heard about it yet".
     function _itemKey(w) { return `${w.id}:${w._mediaType || 'movie'}`; }
-    function _captureSyncBaseline() {
-      _syncBaseline = {
+    function _captureSyncBaseline(profileId) {
+      _getSyncState(profileId).baseline = {
         watched: new Set((watchedList || []).map(_itemKey)),
         to_watch: new Set((toWatchList || []).map(_itemKey)),
         disliked: new Set((dislikedList || []).map(_itemKey)),
         not_interested: new Set((notInterestedList || []).map(_itemKey))
       };
     }
+    function _listSig(list) {
+      return (list || []).map(w => _itemKey(w) + '|' + (w.rating ?? '') + '|' + (w.title || w.name || '')).join('\n');
+    }
 
-    // Union-merge two item lists by id+mediaType, preferring the local copy on
-    // overlap (local edits like rating/notes are assumed more recent than whatever
-    // the server has, since this merge only runs right after a losing race).
-    // baselineKeys (optional): keys present the last time local matched the server —
-    // a server-only item whose key is in baselineKeys was deliberately removed
-    // locally since then, so it's excluded instead of resurrected.
-    function _mergeItemLists(localList, serverList, baselineKeys) {
+    // Union-merge by id+mediaType. The local copy wins on overlap.
+    // A server item whose key is in baselineKeys was removed locally since the
+    // last clean sync, so it stays removed. When honorRemoteDeletes is set, a
+    // local item that was in the baseline and is gone from the server was deleted
+    // on another device and is dropped.
+    function _mergeItemLists(localList, serverList, baselineKeys, honorRemoteDeletes) {
       const key = _itemKey;
-      const localKeys = new Set((localList || []).map(key));
-      const merged = new Map((localList || []).map(w => [key(w), w]));
+      const serverKeys = new Set((serverList || []).map(key));
+      const merged = new Map();
+      for (const item of (localList || [])) {
+        const k = key(item);
+        if (honorRemoteDeletes && baselineKeys && baselineKeys.has(k) && !serverKeys.has(k)) continue;
+        merged.set(k, item);
+      }
       for (const item of (serverList || [])) {
         const k = key(item);
-        if (localKeys.has(k)) continue; // local already has it and wins on conflict
-        if (baselineKeys && baselineKeys.has(k)) continue; // deliberately removed locally — don't resurrect
+        if (merged.has(k)) continue;
+        if (baselineKeys && baselineKeys.has(k)) continue;
         merged.set(k, item);
       }
       return Array.from(merged.values());
+    }
+
+    function _applyPulledLibrary(serverData, baseline, honorRemoteDeletes) {
+      const pull = (localList, serverList, baselineKeys) => {
+        if (!Array.isArray(serverList)) return { list: localList, diverged: false };
+        const merged = _mergeItemLists(localList, sanitizeLibraryList(serverList), baselineKeys, honorRemoteDeletes);
+        return { list: merged, diverged: _listSig(merged) !== _listSig(serverList) };
+      };
+      const base = baseline || {};
+      const watched = pull(watchedList, serverData.watched, base.watched);
+      const toWatch = pull(toWatchList, serverData.to_watch, base.to_watch);
+      const disliked = pull(dislikedList, serverData.disliked, base.disliked);
+      const passed = pull(notInterestedList, serverData.not_interested, base.not_interested);
+      watchedList = watched.list;
+      toWatchList = toWatch.list;
+      dislikedList = disliked.list;
+      notInterestedList = passed.list;
+      Store.setItem('horror_roki_watched', JSON.stringify(watchedList));
+      Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList));
+      Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList));
+      Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList));
+      watchedIds = new Set([...toWatchList, ...watchedList, ...dislikedList, ...notInterestedList].map(w => `${w.id}:${w._mediaType || 'movie'}`));
+      return watched.diverged || toWatch.diverged || disliked.diverged || passed.diverged;
     }
 
     let _pushInFlight = null; // promise for the currently-running doPush, or null when idle
@@ -99,6 +141,9 @@
       const doPush = async (retried = false, forceThisAttempt = force) => {
         // Build the payload fresh on each attempt so a retry after a merge reflects
         // base_synced_at and list contents as of right now, not whatever was queued first.
+        const profileAtStart = Store.getProfile();
+        const epochAtStart = _syncEpoch;
+        const state = _getSyncState(profileAtStart);
         const payload = {
           watched: watchedList,
           to_watch: toWatchList,
@@ -107,51 +152,55 @@
           chat_history: chatHistory.slice(-30),
           llm_config: llmConfig,
           synced_at: new Date().toISOString(),
-          base_synced_at: _lastServerSyncedAt // server version we last pulled — lets the Worker detect conflicts
+          base_synced_at: state.savedAt
         };
         try {
           const path = forceThisAttempt ? '/api/data?force=1' : '/api/data';
-          const r = await _dataFetch(path, { method: 'POST', body: payload });
-          _lastServerSyncedAt = r.saved_at || payload.synced_at;
+          const r = await _dataFetch(path, { method: 'POST', body: payload, profile: profileAtStart });
+          if (_syncEpoch !== epochAtStart || Store.getProfile() !== profileAtStart) return;
+          if (!r || !r.saved_at) {
+            const err = new Error('Cloud save was not confirmed');
+            err.status = 0;
+            throw err;
+          }
+          state.savedAt = r.saved_at;
           console.log('[Brous] Cloud save OK:', r);
           setSyncLabel('✓ Saved', '#4ade80');
-          _captureSyncBaseline(); // local now matches server exactly
+          _captureSyncBaseline(profileAtStart);
         } catch (e) {
+          if (_syncEpoch !== epochAtStart || Store.getProfile() !== profileAtStart) throw e;
           if (e.status === 409 && !retried) {
-            // Someone else saved since we last pulled (e.g. another device, or another
-            // tab of this same app). Pull their version and merge it with our current
-            // in-memory lists so neither side's additions are lost — but anything
-            // present in _syncBaseline that's now missing locally was a deliberate
-            // local removal/move, not data to resurrect, so the merge excludes it.
             console.warn('[Brous] Stale write detected, merging with server before retry...');
+            let merged = false;
             try {
-              const serverData = await _dataFetch('/api/data');
-              if (serverData && typeof serverData === 'object') {
-                watchedList = _mergeItemLists(watchedList, sanitizeLibraryList(serverData.watched), _syncBaseline?.watched);
-                toWatchList = _mergeItemLists(toWatchList, sanitizeLibraryList(serverData.to_watch), _syncBaseline?.to_watch);
-                dislikedList = _mergeItemLists(dislikedList, sanitizeLibraryList(serverData.disliked), _syncBaseline?.disliked);
-                notInterestedList = _mergeItemLists(notInterestedList, sanitizeLibraryList(serverData.not_interested), _syncBaseline?.not_interested);
-                Store.setItem('horror_roki_watched', JSON.stringify(watchedList));
-                Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList));
-                Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList));
-                Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList));
-                watchedIds = new Set([...toWatchList,...watchedList,...dislikedList,...notInterestedList].map(w=>`${w.id}:${w._mediaType||'movie'}`));
-                if (serverData.synced_at) _lastServerSyncedAt = serverData.synced_at;
+              const serverData = await _dataFetch('/api/data', { profile: profileAtStart });
+              if (serverData && typeof serverData === 'object' && Store.getProfile() === profileAtStart && _syncEpoch === epochAtStart) {
+                _applyPulledLibrary(serverData, state.baseline, true);
                 updateAllLibraryRenders(); renderPersonalStats();
+                if (serverData.saved_at) {
+                  state.savedAt = serverData.saved_at;
+                  merged = true;
+                } else {
+                  // Worker that does not return saved_at cannot satisfy the guard.
+                  // One forced retry writes the merged lists. A current worker returns saved_at and skips this.
+                  if (serverData.synced_at) state.savedAt = serverData.synced_at;
+                  await doPush(true, true);
+                  return;
+                }
               }
             } catch (mergeErr) {
               console.warn('[Brous] Merge pull failed:', mergeErr.message);
             }
-            // Retry as a FORCE write. We've just pulled + union-merged the server's copy
-            // into our lists, so nothing is lost — but the plain retry kept 409'ing because
-            // the GET payload's synced_at doesn't equal the server's authoritative saved_at
-            // (the value the conflict guard checks), so base_synced_at never matched. Forcing
-            // the reconciled write resolves the conflict cleanly instead of dead-ending.
-            await doPush(true, true);
+            if (!merged) {
+              setSyncLabel('Conflict — reload', '#f87171');
+              throw e;
+            }
+            await doPush(true, false);
             return;
           }
           console.warn('[Brous] Cloud save failed:', e.message);
           setSyncLabel(e.status === 409 ? 'Conflict — reload' : 'Save failed', '#f87171');
+          throw e;
         }
       };
 
@@ -178,48 +227,55 @@
       };
 
       if (immediate) { await runSerially(); }
-      else { clearTimeout(_syncTimeout); _syncTimeout = setTimeout(runSerially, 1200); }
+      else {
+        clearTimeout(_syncTimeout);
+        _syncTimeout = setTimeout(() => { runSerially().catch(e => console.warn('[Brous] Cloud save failed:', e && e.message)); }, 1200);
+      }
+    }
+
+    function _refreshAfterPull() {
+      updateAllLibraryRenders(); renderPersonalStats();
+      if (typeof updateHomeSnapshot === 'function') updateHomeSnapshot();
+      try { renderCuratorMessages(); } catch (e) {}
+      if (typeof currentRecPool !== 'undefined' && currentRecPool.length) {
+        if (typeof recomputeRecommendationsDebounced === 'function') recomputeRecommendationsDebounced(200);
+        else if (typeof recomputeRecommendations === 'function') recomputeRecommendations();
+      } else if (typeof refreshRecPool === 'function' && !(typeof _recPoolLoading !== 'undefined' && _recPoolLoading)) {
+        refreshRecPool().catch(() => {});
+      }
     }
 
     async function syncFromServer() {
       // If a local edit is mid-flight to the server (debounced or already sending),
       // flush it first. Otherwise this pull's GET can land on the server's pre-edit
-      // copy and blind-overwrite the in-memory lists with it — e.g. remove a title
-      // from To Watch, then the periodic auto-sync (650ms after page load) pulls the
-      // not-yet-saved server copy back over it and the removal silently reappears
-      // (and then gets re-pushed, undoing the removal on the server too).
+      // copy and the merge would treat that edit as not having happened yet.
+      const epoch = _syncEpoch;
+      const profileAtStart = Store.getProfile();
       if (_syncTimeout || _pushInFlight) {
         clearTimeout(_syncTimeout);
         _syncTimeout = null;
         try { await pushToServer(true); } catch (e) {}
       }
+      if (_syncEpoch !== epoch || Store.getProfile() !== profileAtStart) return null;
+      const state = _getSyncState(profileAtStart);
+      const baselineAtStart = state.baseline;
+      const revAtStart = _libraryRev;
       try {
-        const serverData = await _dataFetch('/api/data');
+        const serverData = await _dataFetch('/api/data', { profile: profileAtStart });
+        if (_syncEpoch !== epoch || Store.getProfile() !== profileAtStart) return null;
         if (!serverData || typeof serverData !== 'object') return null;
-        if (serverData.synced_at) _lastServerSyncedAt = serverData.synced_at;
-        let changed = false;
-        if (Array.isArray(serverData.watched)) { watchedList = sanitizeLibraryList(serverData.watched); Store.setItem('horror_roki_watched', JSON.stringify(watchedList)); changed = true; }
-        if (Array.isArray(serverData.to_watch)) { toWatchList = sanitizeLibraryList(serverData.to_watch); Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList)); changed = true; }
-        if (Array.isArray(serverData.disliked)) { dislikedList = sanitizeLibraryList(serverData.disliked); Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList)); changed = true; }
-        if (Array.isArray(serverData.not_interested)) { notInterestedList = sanitizeLibraryList(serverData.not_interested); Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList)); changed = true; }
-        if (Array.isArray(serverData.chat_history) && serverData.chat_history.length > 0) { chatHistory = serverData.chat_history; Store.setItem('horror_roki_chat', JSON.stringify(chatHistory)); changed = true; }
-        if (changed) {
-          watchedIds = new Set([...toWatchList,...watchedList,...dislikedList,...notInterestedList].map(w=>`${w.id}:${w._mediaType||'movie'}`));
-          updateAllLibraryRenders(); renderPersonalStats();
-          if (typeof updateHomeSnapshot === 'function') updateHomeSnapshot();
-          try { renderCuratorMessages(); } catch(e){}
-          // Library from the cloud may change exclusions/taste — re-rank if a pool exists,
-          // otherwise kick a pool build (boot may have already started one).
-          if (typeof currentRecPool !== 'undefined' && currentRecPool.length) {
-            if (typeof recomputeRecommendationsDebounced === 'function') recomputeRecommendationsDebounced(200);
-            else if (typeof recomputeRecommendations === 'function') recomputeRecommendations();
-          } else if (typeof refreshRecPool === 'function' && !(typeof _recPoolLoading !== 'undefined' && _recPoolLoading)) {
-            refreshRecPool().catch(() => {});
-          }
-          setSyncLabel('✓ Synced', '#4ade80');
-          console.log('[Brous] Cloud load OK ✓');
+        if (serverData.saved_at) state.savedAt = serverData.saved_at;
+        const honorRemoteDeletes = _libraryRev === revAtStart;
+        _pullDiverged = _applyPulledLibrary(serverData, baselineAtStart, honorRemoteDeletes);
+        if (Array.isArray(serverData.chat_history) && serverData.chat_history.length > 0 && honorRemoteDeletes) {
+          chatHistory = serverData.chat_history;
+          Store.setItem('horror_roki_chat', JSON.stringify(chatHistory));
         }
-        _captureSyncBaseline(); // local now matches server exactly
+        if (_syncEpoch !== epoch || Store.getProfile() !== profileAtStart) return null;
+        if (!_pullDiverged) _captureSyncBaseline(profileAtStart);
+        _refreshAfterPull();
+        setSyncLabel('✓ Synced', '#4ade80');
+        console.log('[Brous] Cloud load OK ✓');
         return serverData;
       } catch (e) {
         console.warn('[Brous] Cloud sync failed:', e.message);
@@ -246,22 +302,12 @@
         // This way a manual sync picks up edits made on other devices instead of
         // always overwriting them — pushToServer's own 409 handling is a backstop
         // for the rare race where another device saves in between these two calls.
-        const before = { watchedList: [...watchedList], toWatchList: [...toWatchList], dislikedList: [...dislikedList], notInterestedList: [...notInterestedList] };
         const result = await syncFromServer();
         if (!result) {
-          // syncFromServer returned null — KV not bound or Worker not configured
+          // syncFromServer returned null — KV not bound, Worker not configured, or the profile changed mid-pull
           setSyncLabel('No KV — use Transfer ↑', '#f87171');
           setTimeout(() => setSyncLabel('Sync', '#a1a1aa'), 4000);
-        } else {
-          // Merge back in any local-only items the pull would otherwise have dropped
-          // (e.g. something added in the brief window before this sync ran). Baseline
-          // keeps this from resurrecting something deliberately removed in that window.
-          watchedList = _mergeItemLists(before.watchedList, watchedList, _syncBaseline?.watched);
-          toWatchList = _mergeItemLists(before.toWatchList, toWatchList, _syncBaseline?.to_watch);
-          dislikedList = _mergeItemLists(before.dislikedList, dislikedList, _syncBaseline?.disliked);
-          notInterestedList = _mergeItemLists(before.notInterestedList, notInterestedList, _syncBaseline?.not_interested);
-          watchedIds = new Set([...toWatchList,...watchedList,...dislikedList,...notInterestedList].map(w=>`${w.id}:${w._mediaType||'movie'}`));
-          updateAllLibraryRenders(); renderPersonalStats();
+        } else if (_pullDiverged) {
           await pushToServer(true);
         }
       } catch(e) {
@@ -277,18 +323,38 @@
     // let search + sort operate across the ENTIRE list so a 700-item library is
     // actually browsable. Re-rendering the active pane on every keystroke/sort change.
     let librarySearch = '';
-    let librarySort = 'added';
+    // Each list keeps its own sort. One global value was sorting the queue by rating date.
+    const LIBRARY_SORT_DEFAULT = { towatch: 'added', watched: 'recent', disliked: 'added', notinterested: 'added' };
+    let librarySortByTab = { towatch: 'added', watched: 'recent', disliked: 'added', notinterested: 'added' };
+    let libraryActiveTab = 'towatch';
+    let watchedLayout = 'rows';
+    try {
+      const savedLayout = localStorage.getItem('brous_watched_layout');
+      if (savedLayout === 'posters' || savedLayout === 'rows') watchedLayout = savedLayout;
+    } catch (_) {}
     const LIBRARY_DISPLAY_CAP = 120; // cap rendered nodes for performance; search narrows further
 
     function onLibrarySearch() {
       const el = document.getElementById('library-search');
       librarySearch = (el ? el.value : '').trim().toLowerCase();
+      renderLibrarySearchHits();
       rerenderActivePersonalPane();
     }
     function onLibrarySort() {
       const el = document.getElementById('library-sort');
-      librarySort = el ? el.value : 'added';
+      librarySortByTab[libraryActiveTab] = el ? el.value : (LIBRARY_SORT_DEFAULT[libraryActiveTab] || 'added');
       rerenderActivePersonalPane();
+    }
+    function syncWatchedLayout() {
+      const c = document.getElementById('watched-content');
+      const btn = document.getElementById('watched-layout-btn');
+      if (c) c.classList.toggle('library-rows', watchedLayout === 'rows');
+      if (btn) btn.textContent = watchedLayout === 'rows' ? 'Posters' : 'Rows';
+    }
+    function toggleWatchedLayout() {
+      watchedLayout = watchedLayout === 'rows' ? 'posters' : 'rows';
+      try { localStorage.setItem('brous_watched_layout', watchedLayout); } catch (_) {}
+      syncWatchedLayout();
     }
     // Re-run only the render for whichever personal pane is currently visible.
     function rerenderActivePersonalPane() {
@@ -300,15 +366,18 @@
     // Apply the active search term + sort order to a list, returning a new array.
     // `opts.preserveOrder` keeps the list's own order for the "added" sort (lists are
     // unshift-ordered = most-recent-first already), so we don't disturb queue order.
-    function applyLibraryView(list) {
+    function libraryTitleMatch(it, q) {
+      const t = (it.title || it.name || it.original_title || it.original_name || '').toLowerCase();
+      return t.includes(q);
+    }
+    function applyLibraryView(list, tab) {
       let out = list.slice();
-      if (librarySearch) {
-        out = out.filter(it => {
-          const t = (it.title || it.name || it.original_title || it.original_name || '').toLowerCase();
-          return t.includes(librarySearch);
-        });
-      }
-      switch (librarySort) {
+      if (librarySearch) out = out.filter(it => libraryTitleMatch(it, librarySearch));
+      const sort = librarySortByTab[tab] || LIBRARY_SORT_DEFAULT[tab] || 'added';
+      switch (sort) {
+        case 'recent':
+          out.sort((a, b) => (b._ts || 0) - (a._ts || 0));
+          break;
         case 'rating':
           out.sort((a, b) => (b.rating || 0) - (a.rating || 0));
           break;
@@ -323,6 +392,51 @@
         // 'added' → leave in native (most-recent-first) order
       }
       return out;
+    }
+    function renderLibrarySearchHits() {
+      const box = document.getElementById('library-search-hits');
+      if (!box) return;
+      if (!librarySearch) {
+        box.classList.add('hidden');
+        box.innerHTML = '';
+        return;
+      }
+      const groups = [
+        ['Queue', toWatchList],
+        ['Watched', watchedList],
+        ['Disliked', dislikedList],
+        ['Passed', typeof notInterestedList !== 'undefined' ? notInterestedList : []],
+      ];
+      const hits = [];
+      const CAP = 40;
+      let html = '';
+      groups.forEach(([label, list]) => {
+        if (hits.length >= CAP) return;
+        const matches = (list || []).filter(it => libraryTitleMatch(it, librarySearch));
+        if (!matches.length) return;
+        html += `<div class="library-search-group"><div class="library-search-label">${label}</div>`;
+        matches.forEach(it => {
+          if (hits.length >= CAP) return;
+          const title = escapeHtml(it.title || it.name || 'Untitled');
+          const year = (it.release_date || it.first_air_date || '').slice(0, 4);
+          html += `<button type="button" class="library-search-hit" data-hit="${hits.length}">${title}${year ? ' · ' + year : ''}</button>`;
+          hits.push(it);
+        });
+        html += `</div>`;
+      });
+      if (!hits.length) {
+        const raw = (document.getElementById('library-search')?.value || '').trim();
+        box.innerHTML = `<div class="library-search-empty">No titles match “${escapeHtml(raw)}” in your library</div>`;
+      } else {
+        box.innerHTML = html;
+      }
+      box.classList.remove('hidden');
+      box.querySelectorAll('[data-hit]').forEach(btn => {
+        btn.onclick = () => {
+          const item = hits[Number(btn.dataset.hit)];
+          if (item && typeof openModal === 'function') openModal(item).catch(() => {});
+        };
+      });
     }
     // Small helper: the "+N more" footer, only shown when not searching and the list
     // exceeds the display cap.
@@ -358,7 +472,7 @@
             <div class="library-next-meta">${year || ''}${mediaType === 'tv' ? ' · TV' : ' · Movie'}</div>
             ${typeof wtwBlockHtml === 'function' ? wtwBlockHtml(item.id, mediaType, { compact: false }) : ''}
             <div class="library-next-actions">
-              <button type="button" class="th-primary roku-play-btn" data-lnu="play">Play</button>
+              <button type="button" class="th-primary roku-play-btn" data-lnu="play"><span class="play-on">Play</span><span class="play-off">Engine offline</span></button>
               <button type="button" class="th-primary" data-lnu="watched">Watched</button>
               <button type="button" class="th-secondary" data-lnu="random">Random</button>
               <button type="button" class="th-ghost" data-lnu="remove">Remove</button>
@@ -400,7 +514,7 @@
       // Filter + sort across the WHOLE queue, then cap for rendering. Each rendered
       // row is addressed by item id + media type (not array index), so it stays
       // correct after sorting/searching and after concurrent swipe/click actions.
-      const view = applyLibraryView(toWatchList);
+      const view = applyLibraryView(toWatchList, 'towatch');
       if (!view.length) {
         renderLibraryNextUp(null);
         c.innerHTML = `<div class="empty-state col-span-full"><span class="empty-state-icon">🔍</span><div class="text-sm font-medium text-zinc-400">No matches in your queue</div></div>`;
@@ -433,7 +547,7 @@
             </div>
             ${typeof wtwBlockHtml === 'function' ? wtwBlockHtml(item.id, mediaType, { compact: true }) : ''}
             <div class="lib-actions">
-              <button type="button" class="roku-play-btn" onclick="event.stopPropagation(); playOnRokuFromQueue(${item.id}, '${mediaType}', this)">Play</button>
+              <button type="button" class="roku-play-btn" onclick="event.stopPropagation(); playOnRokuFromQueue(${item.id}, '${mediaType}', this)"><span class="play-on">Play</span><span class="play-off">Engine offline</span></button>
               <button onclick="markWatchedFromToWatch(${item.id}, '${mediaType}')" class="bg-emerald-900 border border-emerald-700/50 text-emerald-300">Watched</button>
               <button id="tw-trailer-${item.id}" class="border border-zinc-700 text-zinc-600 hidden">▶</button>
               <button onclick="passFromToWatch(${item.id}, '${mediaType}')" class="border border-zinc-700 text-zinc-300" title="Pass">Pass</button>
@@ -766,6 +880,7 @@
     function renderWatched() {
       const c = document.getElementById('watched-content');
       if (!c) return;
+      syncWatchedLayout();
       if (!watchedList.length) {
         c.innerHTML = `<div class="empty-state lib-empty">
           <span class="empty-state-icon">👁</span>
@@ -778,7 +893,7 @@
         </div>`;
         return;
       }
-      const view = applyLibraryView(watchedList);
+      const view = applyLibraryView(watchedList, 'watched');
       if (!view.length) {
         c.innerHTML = `<div class="empty-state col-span-full"><span class="empty-state-icon">🔍</span><div class="text-sm font-medium text-zinc-400">No matches in your watched library</div></div>`;
         return;
@@ -818,10 +933,19 @@
       shown.forEach((item, i) => {
         if (i >= watchedRows.length) return;
         const posterEl = watchedRows[i].querySelector('.lib-poster');
+        const titleEl = watchedRows[i].querySelector('.lib-title');
+        const openWatched = (sourceEl) => (e) => {
+          e.stopPropagation();
+          openModal(item, { sourceEl: sourceEl || posterEl }).catch(() => {});
+        };
         if (posterEl && item) {
           posterEl.style.cursor = 'pointer';
           posterEl.title = 'View details';
-          posterEl.onclick = (e) => { e.stopPropagation(); openModal(item, { sourceEl: posterEl }).catch(()=>{}); };
+          posterEl.onclick = openWatched(posterEl);
+        }
+        if (titleEl && item) {
+          titleEl.style.cursor = 'pointer';
+          titleEl.onclick = openWatched(titleEl);
         }
       });
 
@@ -833,7 +957,7 @@
       const c = document.getElementById('disliked-content');
       if (!c) return;
       if (!dislikedList.length) { c.innerHTML = `<div class="empty-state"><span class="empty-state-icon">👎</span><div class="text-sm font-medium text-zinc-400">Nothing disliked yet</div><div class="text-xs text-zinc-600 mt-1">Disliked titles are excluded from recommendations.</div></div>`; return; }
-      const view = applyLibraryView(dislikedList);
+      const view = applyLibraryView(dislikedList, 'disliked');
       if (!view.length) {
         c.innerHTML = `<div class="empty-state col-span-full"><span class="empty-state-icon">🔍</span><div class="text-sm font-medium text-zinc-400">No matches in your disliked list</div></div>`;
         return;
@@ -887,7 +1011,7 @@
         c.innerHTML = `<div class="empty-state"><span class="empty-state-icon">🚫</span><div class="text-sm font-medium text-zinc-400">Nothing passed yet</div><div class="text-xs text-zinc-600 mt-1">Pass hides a title and ranks films like it lower.</div></div>`;
         return;
       }
-      const view = applyLibraryView(notInterestedList);
+      const view = applyLibraryView(notInterestedList, 'notinterested');
       if (!view.length) {
         c.innerHTML = `<div class="empty-state col-span-full"><span class="empty-state-icon">🔍</span><div class="text-sm font-medium text-zinc-400">No matches in your hidden list</div></div>`;
         return;
@@ -1028,9 +1152,9 @@
 
     // Simple tabs for top personal (To Watch etc moved to top)
     function switchPersonalTab(tab) {
-      // Clear the search box when switching lists so each tab starts unfiltered.
-      const searchEl = document.getElementById('library-search');
-      if (searchEl && searchEl.value) { searchEl.value = ''; librarySearch = ''; }
+      libraryActiveTab = LIBRARY_SORT_DEFAULT[tab] ? tab : 'towatch';
+      const sortEl = document.getElementById('library-sort');
+      if (sortEl) sortEl.value = librarySortByTab[libraryActiveTab] || 'added';
       document.querySelectorAll('.personal-pane').forEach(p => p.classList.add('hidden'));
       document.querySelectorAll('.personal-tab').forEach(b => b.classList.remove('active'));
       const pane = document.getElementById('pane-' + tab);
@@ -1042,6 +1166,7 @@
       }
       const btn = document.getElementById('tab-' + tab);
       if (btn) btn.classList.add('active');
+      rerenderActivePersonalPane();
 
       // Re-apply swipes for the newly visible pane
       setTimeout(() => {

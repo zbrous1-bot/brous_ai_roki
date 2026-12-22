@@ -225,12 +225,13 @@ function parseLetterboxdCsv(text) {
     if (!name) continue;
     let year = yearIdx >= 0 ? parseInt(cols[yearIdx], 10) : NaN;
     if (!Number.isFinite(year)) year = null;
-    // Letterboxd ratings are often 0.5–5 stars
+    // Letterboxd ratings are often 0.5–5 stars. A blank cell is unrated, not a 3.
     let rating = ratingIdx >= 0 ? parseFloat(cols[ratingIdx]) : NaN;
-    if (!Number.isFinite(rating) || rating <= 0) rating = 3;
-    if (rating > 5) rating = 5;
-    // Round half-stars to nearest int for our 1–5 scale
-    rating = Math.max(1, Math.min(5, Math.round(rating)));
+    if (!Number.isFinite(rating) || rating <= 0) rating = null;
+    else {
+      if (rating > 5) rating = 5;
+      rating = Math.max(1, Math.min(5, Math.round(rating)));
+    }
     rows.push({ name, year, rating });
   }
   return rows;
@@ -254,6 +255,20 @@ async function tmdbSearchMovie(name, year) {
   return results[0];
 }
 
+let _letterboxdUndoKeys = [];
+
+function undoLetterboxdImport() {
+  if (!_letterboxdUndoKeys.length || typeof watchedList === 'undefined') return;
+  const keys = new Set(_letterboxdUndoKeys);
+  watchedList = watchedList.filter(w => !keys.has(`${w.id}:${w._mediaType || 'movie'}`));
+  _letterboxdUndoKeys = [];
+  if (typeof saveWatched === 'function') saveWatched();
+  const btn = document.getElementById('settings-letterboxd-undo');
+  if (btn) btn.classList.add('hidden');
+  const status = document.getElementById('settings-letterboxd-status');
+  if (status) { status.textContent = 'Import undone'; status.style.color = '#a1a1aa'; }
+}
+
 async function importLetterboxdFile(file, statusEl) {
   if (!file) return;
   const setStatus = (msg, color) => {
@@ -273,7 +288,10 @@ async function importLetterboxdFile(file, statusEl) {
   // Cap for UI responsiveness / TMDB rate limits
   const MAX = 250;
   const batch = rows.slice(0, MAX);
-  let added = 0, skipped = 0, failed = 0;
+  let added = 0, skipped = 0, failed = 0, rated = 0, unrated = 0;
+  _letterboxdUndoKeys = [];
+  const undoBtn = document.getElementById('settings-letterboxd-undo');
+  if (undoBtn) undoBtn.classList.add('hidden');
   const genreHits = Object.create(null);
   const t0 = Date.now();
 
@@ -296,11 +314,20 @@ async function importLetterboxdFile(file, statusEl) {
         genre_ids: m.genre_ids || [],
         overview: m.overview || '',
         _mediaType: 'movie',
-      }, row.rating);
+      }, row.rating, { silent: true });
       (m.genre_ids || []).forEach(g => { genreHits[g] = (genreHits[g] || 0) + 1; });
+      _letterboxdUndoKeys.push(key);
+      if (row.rating == null) unrated++; else rated++;
       added++;
     } catch (_) { failed++; }
   }
+
+  if (typeof renderWatched === 'function') renderWatched();
+  if (typeof renderToWatch === 'function') renderToWatch();
+  if (typeof renderDisliked === 'function') renderDisliked();
+  if (typeof renderNotInterested === 'function') renderNotInterested();
+  if (typeof updateLibraryCounts === 'function') updateLibraryCounts();
+  if (typeof pushToServer === 'function') pushToServer();
 
   const topGenres = Object.entries(genreHits)
     .sort((a, b) => b[1] - a[1])
@@ -311,8 +338,9 @@ async function importLetterboxdFile(file, statusEl) {
   const learned = topGenres.length
     ? ` We learned: ${topGenres.join(', ')}.`
     : '';
+  if (undoBtn && added > 0) undoBtn.classList.remove('hidden');
   setStatus(
-    `Imported ${added} title${added === 1 ? '' : 's'} in ${secs}s` +
+    `Imported ${added} title${added === 1 ? '' : 's'} (${rated} rated, ${unrated} unrated) in ${secs}s` +
     (skipped ? ` · ${skipped} already watched` : '') +
     (failed ? ` · ${failed} unmatched` : '') +
     (rows.length > MAX ? ` · first ${MAX} of ${rows.length} rows` : '') +
@@ -320,14 +348,13 @@ async function importLetterboxdFile(file, statusEl) {
     '#4ade80'
   );
   try {
-    showToast(`Letterboxd: +${added} rated${learned ? ' · taste updated' : ''}`, 'success');
+    showToast(`Letterboxd: +${added} (${rated} rated, ${unrated} unrated)${learned ? ' · taste updated' : ''}`, 'success');
   } catch (_) {}
   if (typeof refreshProductChrome === 'function') refreshProductChrome();
   if (typeof recomputeRecommendations === 'function') recomputeRecommendations();
   try { Store.removeItem(COLD_START_DISMISS_KEY); } catch (_) {}
   updateColdStartUI();
   if (typeof recomputeRecommendations === 'function') recomputeRecommendations();
-  if (typeof showToast === 'function') showToast(`Letterboxd: +${added} watched`);
 }
 
 function wireLetterboxdImport() {

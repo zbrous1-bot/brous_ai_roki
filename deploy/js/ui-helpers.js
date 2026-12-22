@@ -167,24 +167,72 @@
       return (typeof item.imdb_rating === 'number' && votes > 0) ? item.imdb_rating.toFixed(1) : null;
     }
 
+    function imdbTitleId(value) {
+      return /^tt\d+$/.test(value || '') ? value : '';
+    }
+
+    function paintImdbAnchor(anchor, score, title) {
+      if (!anchor) return;
+      const name = title || '';
+      if (score) {
+        anchor.textContent = '';
+        const span = document.createElement('span');
+        span.textContent = score;
+        anchor.appendChild(span);
+        anchor.title = `IMDb rating ${score} out of 10 for ${name}`;
+      } else {
+        anchor.textContent = 'IMDb';
+        anchor.title = name ? `Find ${name} on IMDb` : 'Find on IMDb';
+      }
+      anchor.setAttribute('aria-label', anchor.title);
+    }
+
+    // The number on the chip is the rating for one tconst. The href has to be that
+    // title. A search URL can open a different film (a remake, or a movie when the
+    // score belongs to a series), so a score is only shown once the id is known.
     function imdbBadgeHtml(item, domId) {
       const title = item.title || item.name || '';
       const year = String(item.release_date || item.first_air_date || '').slice(0, 4);
-      // Validated rather than trusted — this goes straight into an href, and the id comes
-      // from an upstream API rather than from our own table.
-      const validId = /^tt\d+$/.test(item.imdb_id || '') ? item.imdb_id : null;
+      const validId = imdbTitleId(item && item.imdb_id);
+      const mt = item && item._mediaType === 'tv' ? 'tv' : 'movie';
       const href = validId
         ? `https://www.imdb.com/title/${validId}/`
-        : `https://www.imdb.com/find/?q=${encodeURIComponent(title + (year ? ' ' + year : ''))}&s=tt&ttype=ft`;
-      const score = imdbScoreText(item) || '';
-      const hasScore = !!score;
-      const label = hasScore
+        : `https://www.imdb.com/find/?q=${encodeURIComponent(title + (year ? ' ' + year : ''))}&s=tt&ttype=${mt === 'tv' ? 'tv' : 'ft'}`;
+      const score = validId ? (imdbScoreText(item) || '') : '';
+      const label = score
         ? `IMDb rating ${score} out of 10 for ${title}`
         : `Find ${title} on IMDb`;
-      return `<a ${domId ? `id="${domId}" ` : ''}href="${href}" target="_blank" rel="noopener" `
+      return `<a ${domId ? `id="${domId}" ` : ''}data-imdb-badge="1" data-imdb-id="${validId}" href="${href}" target="_blank" rel="noopener" `
         + `title="${escapeHtml(label)}" aria-label="${escapeHtml(label)}" `
         + `class="inline-flex items-center gap-1 text-[11px] px-1.5 py-1 rounded bg-[#f5c518] text-black font-bold no-underline">`
-        + `${hasScore ? `<span>${score}</span>` : 'IMDb'}</a>`;
+        + `${score ? `<span>${score}</span>` : 'IMDb'}</a>`;
+    }
+
+    // Point a chip at a title. If that title is not the one the number was drawn for,
+    // drop the number until this title's rating comes back, so the chip never shows
+    // one film's score on another film's page.
+    function applyImdbLink(anchor, imdbId, title, item) {
+      const id = imdbTitleId(imdbId);
+      if (!anchor || !id) return;
+      const prev = anchor.dataset.imdbId || '';
+      if (prev === id) return;
+      anchor.href = `https://www.imdb.com/title/${id}/`;
+      anchor.dataset.imdbId = id;
+      anchor.dataset.imdbPending = id;
+      paintImdbAnchor(anchor, '', title);
+      apiFetch(`/api/ratings?ids=${id}`).then(d => {
+        if (!anchor.isConnected || anchor.dataset.imdbPending !== id) return;
+        const row = d && !d.error ? d[id] : null;
+        const rating = row ? Number(row.r) : NaN;
+        const votes = row ? Number(row.v) : 0;
+        const score = Number.isFinite(rating) && votes > 0 ? rating.toFixed(1) : '';
+        if (item && anchor.dataset.imdbId === id) {
+          item.imdb_id = id;
+          item.imdb_rating = score ? rating : null;
+          item.imdb_votes = score ? votes : 0;
+        }
+        paintImdbAnchor(anchor, score, title);
+      }).catch(() => {});
     }
 
     // ---- Cosmic Horror (shared by the Browse filter and the For You pool) ----
@@ -680,6 +728,7 @@
       const clearBtn = document.getElementById('search-clear-btn');
       if (clearBtn) clearBtn.classList.toggle('hidden', !query);
       if (query.length === 0) {
+        _searchGen++;
         document.querySelectorAll('.search-chip.active').forEach(c => c.classList.remove('active'));
         // Box cleared — reset back to the initial empty state instead of leaving stale results up.
         const container = document.getElementById('results');
@@ -1540,8 +1589,9 @@
     }
 
     async function apiFetch(path, options = {}) {
-      // TMDB routes are open (token protected server-side); /api/data and /api/llm require the shared password.
-      const isDataPath = path.startsWith('/api/data');
+      // TMDB routes are open (token protected server-side). A 401 from TMDB means the
+      // server token was rejected. Only a 401 from a password route forgets the password.
+      const wipesPassword = path.startsWith('/api/data') || path.startsWith('/api/llm') || path.startsWith('/api/play');
       const headers = { ...getAuthHeaders() };
       if (options.body && !headers['Content-Type']) {
         headers['Content-Type'] = 'application/json';
@@ -1572,12 +1622,14 @@
       }
       console.log('[Horror Roki] apiFetch to:', url, 'status will be checked next');
       if (res.status === 401) {
-        // Only wipe password for non-data routes.
-        if (!isDataPath) {
+        if (wipesPassword) {
           Store.removeItem('brous_password');
           apiPassword = '';
+          const err = new Error('Unauthorized (wrong or missing password)');
+          err.status = 401;
+          throw err;
         }
-        const err = new Error('Unauthorized (wrong or missing password)');
+        const err = new Error('TMDB token rejected');
         err.status = 401;
         throw err;
       }

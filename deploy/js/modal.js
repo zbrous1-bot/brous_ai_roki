@@ -2,6 +2,7 @@
 
     let currentModalItem = null;
     let _modalCloseTimer = null;
+    let _modalGen = 0;
 
     /**
      * Soft poster continuity into the modal — short flight that dissolves mid-path
@@ -60,8 +61,41 @@
       setTimeout(cleanup, 280);
     }
 
+    function bindModalActions(item) {
+      const addBtn = document.getElementById('modal-add-button');
+      if (!addBtn) return;
+      addBtn.style.display = 'none';
+      let actions = document.getElementById('modal-actions-row');
+      if (!actions) {
+        actions = document.createElement('div');
+        actions.id = 'modal-actions-row';
+        actions.className = 'flex gap-2 mt-2';
+        const footer = addBtn.parentNode;
+        footer.appendChild(actions);
+      }
+      actions.innerHTML = `
+        <button class="flex-1 px-4 py-2 rounded-3xl bg-emerald-700 text-white text-sm" id="ma-towatch">+ Queue</button>
+        <button class="flex-1 px-4 py-2 rounded-3xl bg-zinc-800 border border-zinc-700 text-sm" id="ma-watched">Watched</button>
+        <button class="px-4 py-2 rounded-3xl border border-zinc-700 text-zinc-300 text-sm" id="ma-pass">Pass</button>
+      `;
+      document.getElementById('ma-towatch').onclick = () => { addToToWatch(item); closeModal(); };
+      document.getElementById('ma-watched').onclick = () => {
+        const actions = document.getElementById('modal-actions-row');
+        openInlineRatingPrompt(actions, item, r => {
+          addToWatched(item, r);
+          closeModal();
+        }, { hideButtons: actions ? Array.from(actions.querySelectorAll('button')) : [] });
+      };
+      const passBtn = document.getElementById('ma-pass');
+      if (passBtn) passBtn.onclick = () => {
+        if (typeof addToNotInterested === 'function') addToNotInterested(item);
+        closeModal();
+      };
+    }
+
     async function openModal(item, opts) {
       if (!item) return;
+      const modalGen = ++_modalGen;
       const options = opts && typeof opts === 'object' ? opts : {};
       currentModalItem = item;
       const modal = document.getElementById('detail-modal');
@@ -112,10 +146,14 @@
 
       const isMovie = (item._mediaType || 'movie') === 'movie';
       const mediaPath = isMovie ? 'movie' : 'tv';
+      // Bind before the details fetch so a newer open replaces these handlers
+      // immediately, and a late response cannot bind the previous title.
+      bindModalActions(item);
 
       try {
         // Fetch richer details
         const detail = await apiFetch(`/api/tmdb/3/${mediaPath}/${item.id}`);
+        if (modalGen !== _modalGen) return;
 
         metaEl.innerHTML = `
           ${detail.release_date || detail.first_air_date ? (detail.release_date || detail.first_air_date).slice(0,4) + ' · ' : ''}
@@ -158,6 +196,7 @@
         // that opens it (user-initiated; matches the To Watch list's existing trailer flow).
         try {
           const vdata = await apiFetch(`/api/tmdb/3/${mediaPath}/${item.id}/videos`).catch(() => null);
+          if (modalGen !== _modalGen) return;
           const trailer = (vdata?.results || []).find(v => v.site === 'YouTube' && v.type === 'Trailer')
                        || (vdata?.results || []).find(v => v.site === 'YouTube' && v.type === 'Teaser')
                        || (vdata?.results || []).find(v => v.site === 'YouTube');
@@ -176,8 +215,11 @@
         } catch (_) {}
 
       } catch (e) {
+        if (modalGen !== _modalGen) return;
         overviewEl.textContent = 'Could not load additional details for this title.';
       }
+
+      if (modalGen !== _modalGen) return;
 
       // Availability - now horizontal compact row (scaled down, no vertical stacking)
       if (item.providers) {
@@ -207,34 +249,6 @@
         if (wrap) wrap.style.display = 'none';
       }
 
-      // Rich actions (full lists support)
-      addBtn.style.display = 'none'; // hide single, use our row
-      let actions = document.getElementById('modal-actions-row');
-      if (!actions) {
-        actions = document.createElement('div');
-        actions.id = 'modal-actions-row';
-        actions.className = 'flex gap-2 mt-2';
-        const footer = addBtn.parentNode;
-        footer.appendChild(actions);
-      }
-      actions.innerHTML = `
-        <button class="flex-1 px-4 py-2 rounded-3xl bg-emerald-700 text-white text-sm" id="ma-towatch">+ Queue</button>
-        <button class="flex-1 px-4 py-2 rounded-3xl bg-zinc-800 border border-zinc-700 text-sm" id="ma-watched">Watched</button>
-        <button class="px-4 py-2 rounded-3xl border border-zinc-700 text-zinc-300 text-sm" id="ma-pass">Pass</button>
-      `;
-      document.getElementById('ma-towatch').onclick = () => { addToToWatch(item); closeModal(); };
-      document.getElementById('ma-watched').onclick = () => {
-        const actions = document.getElementById('modal-actions-row');
-        openInlineRatingPrompt(actions, item, r => {
-          addToWatched(item, r);
-          closeModal();
-        }, { hideButtons: actions ? Array.from(actions.querySelectorAll('button')) : [] });
-      };
-      const passBtn = document.getElementById('ma-pass');
-      if (passBtn) passBtn.onclick = () => {
-        if (typeof addToNotInterested === 'function') addToNotInterested(item);
-        closeModal();
-      };
     }
 
     function finishCloseModal() {

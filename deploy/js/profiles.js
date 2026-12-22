@@ -87,6 +87,18 @@
       // (3) Store now resolves personal keys into the new namespace, so simply
       // re-running the boot-time loader swaps the entire library.
       loadPersonalStateFromStore();
+      if (typeof bumpSyncEpoch === 'function') bumpSyncEpoch();
+      if (typeof loadMyServices === 'function' && typeof myServices !== 'undefined') {
+        myServices = loadMyServices();
+      }
+      if (typeof recTune !== 'undefined' && typeof RECTUNE_DEFAULTS !== 'undefined') {
+        let savedTune = null;
+        try { savedTune = JSON.parse(Store.getItem('roki_rec_tune') || 'null'); } catch (_) {}
+        recTune = (savedTune && typeof savedTune === 'object') ? { ...RECTUNE_DEFAULTS, ...savedTune } : { ...RECTUNE_DEFAULTS };
+      }
+      if (typeof invalidateTasteCache === 'function') invalidateTasteCache();
+      if (typeof renderMyServicesPicker === 'function') renderMyServicesPicker();
+      if (typeof initRecTuneSliders === 'function') initRecTuneSliders();
 
       // (4)
       renderProfileSwitcher();

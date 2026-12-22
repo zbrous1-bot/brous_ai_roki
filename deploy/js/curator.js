@@ -38,11 +38,17 @@
     // The local definition that used to live here was removed to avoid two
     // copies drifting apart.
 
+    let _curatorSendBusy = false;
+    let _curatorSendGen = 0;
+
     async function sendToCurator() {
+      if (_curatorSendBusy) return;
       const input = document.getElementById('curator-input');
       if (!input) return;
       const text = input.value.trim();
       if (!text) return;
+      _curatorSendBusy = true;
+      const sendGen = ++_curatorSendGen;
 
       // push user turn
       chatHistory.push({role: 'user', content: text});
@@ -64,6 +70,7 @@
         box.scrollTop = box.scrollHeight;
       }
 
+      try {
       // ── Build rich Curator context ──────────────────────────────────────────
       const prefs = getUserGenrePrefs();
 
@@ -180,7 +187,6 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
         stream: true
       };
 
-      try {
         let llmUrl = '/api/llm';
         if (apiBase) {
           const base = apiBase.replace(/\/+$/, '');
@@ -208,27 +214,36 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
         const box = document.getElementById('curator-messages');
         if (box) { box.appendChild(assistantDiv); box.scrollTop = box.scrollHeight; }
 
+        let sseBuf = '';
+        const takeSse = (block) => {
+          for (const rawLine of block.split('\n')) {
+            const line = rawLine.replace(/\r$/, '');
+            if (!line.startsWith('data:')) continue;
+            const d = line.slice(5).trim();
+            if (!d || d === '[DONE]') continue;
+            try {
+              const j = JSON.parse(d);
+              const delta = j.choices?.[0]?.delta?.content || '';
+              if (delta) {
+                full += delta;
+                textSpan.textContent = full;
+                if (box) box.scrollTop = box.scrollHeight;
+              }
+            } catch (_) {}
+          }
+        };
         while (true) {
           const {done, value} = await reader.read();
-          if (done) break;
-          const chunk = dec.decode(value, {stream:true});
-          // parse data: lines
-          const lines = chunk.split('\n');
-          for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              const d = line.slice(6).trim();
-              if (d === '[DONE]') continue;
-              try {
-                const j = JSON.parse(d);
-                const delta = j.choices?.[0]?.delta?.content || '';
-                if (delta) {
-                  full += delta;
-                  textSpan.textContent = full;
-                  if (box) box.scrollTop = box.scrollHeight;
-                }
-              } catch(_) {}
-            }
+          if (done) {
+            sseBuf += dec.decode();
+            if (sseBuf) takeSse(sseBuf);
+            break;
           }
+          sseBuf += dec.decode(value, {stream: true});
+          const lastNl = sseBuf.lastIndexOf('\n');
+          if (lastNl === -1) continue;
+          takeSse(sseBuf.slice(0, lastNl));
+          sseBuf = sseBuf.slice(lastNl + 1);
         }
 
         // done: save assistant turn
@@ -236,9 +251,13 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
         saveChat();
 
         // parse markers and render special UI (SUGGESTED cards + BATCH)
-        await parseAndRenderCuratorExtras(full, assistantDiv);
+        const pickCount = await parseAndRenderCuratorExtras(full, assistantDiv, sendGen);
 
-        if (status) status.textContent = 'Grounded • streaming via Worker • history kept until explicit clear';
+        if (status && (sendGen == null || sendGen === _curatorSendGen)) {
+          status.textContent = pickCount > 0
+            ? `${pickCount} pick${pickCount === 1 ? '' : 's'}`
+            : 'Reply ready';
+        }
 
       } catch (err) {
         // Remove typing indicator (may already be removed if the error happened
@@ -251,12 +270,59 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
           errDiv.innerHTML = `<span class="text-red-400">The projector bulb flickers... ${escapeHtml(err.message)}</span>`;
           box.appendChild(errDiv);
         }
-        if (status) status.textContent = 'Error talking to Curator. Check password + Worker XAI_TOKEN.';
+        if (status) status.textContent = "Couldn't reach the Curator.";
+      } finally {
+        _curatorSendBusy = false;
       }
     }
 
-    async function parseAndRenderCuratorExtras(fullText, parentDiv) {
-      curatorPicks = [];
+    function curatorStarRating(raw) {
+      const n = Math.round(Number(raw));
+      return (n >= 1 && n <= 5) ? n : 4;
+    }
+
+    async function curatorResolveTitle(title) {
+      const normTitle = s => String(s || '').toLowerCase().replace(/\(\d{4}\)/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
+      try {
+        const search = await apiFetch(`/api/tmdb/3/search/multi?query=${encodeURIComponent(title)}&page=1`);
+        const results = (search.results || []).filter(x => x.media_type === 'movie' || x.media_type === 'tv');
+        if (!results.length) return null;
+        const nt = normTitle(title);
+        const titleOf = x => x.title || x.name || '';
+        const exact = results.filter(x => normTitle(titleOf(x)) === nt).sort((a, b) => (b.vote_count || 0) - (a.vote_count || 0));
+        const r = exact[0] || results[0];
+        if (!r || r.id == null) return null;
+        return {
+          id: r.id,
+          title: titleOf(r) || title,
+          poster_path: r.poster_path || null,
+          mediaType: r.media_type || 'movie',
+          year: (r.release_date || r.first_air_date || '').slice(0, 4),
+          vote: r.vote_average || null,
+        };
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function curatorLibraryItem(p) {
+      if (!p || p.id == null) return null;
+      const mt = p.mediaType || p._mediaType || 'movie';
+      const year = p.year ? String(p.year) : '';
+      return {
+        id: p.id,
+        title: p.title || p.name || 'Untitled',
+        name: p.title || p.name || 'Untitled',
+        poster_path: p.poster_path || null,
+        _mediaType: mt,
+        release_date: mt === 'tv' ? '' : year,
+        first_air_date: mt === 'tv' ? year : '',
+        vote_average: p.vote || null,
+      };
+    }
+
+    async function parseAndRenderCuratorExtras(fullText, parentDiv, sendGen) {
+      const picks = [];
       // Strip TV/mini-series flag tags first so a "]" inside a title like
       // "Midnight Mass [TV Series]" can't prematurely terminate the array capture.
       const sugText = fullText.replace(/\s*\[(?:tv series|mini-?series|miniseries|tv|limited series)\]/gi, '');
@@ -294,38 +360,41 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
           const seenTitles = new Set(libraryRows.map(x => normTitle(x.title || x.name)));
           const loggedIds = new Set(libraryRows.map(x => String(x && x.id)).filter(id => id && id !== 'undefined'));
           titles = titles.filter(t => t && !seenTitles.has(normTitle(t)));
-          if (!titles.length) return;
+          if (titles.length) {
           // Enrich with posters; prefer an EXACT title match so similarly-named films aren't mixed up
           const enrichedSuggested = await Promise.all(titles.map(async (t) => {
             if (!t || t.length < 2) return null;
             const nt = normTitle(t);
             let poster_path = null;
-            let id = Date.now();
+            let id = null;
             let canonical = t;
             let enrichExtra = {};
             // Try local data first (exact normalized title)
             const local = (currentRecPool||[]).find(x => x.title && normTitle(x.title) === nt);
-            if (local) {
+            if (local && local.id != null) {
               poster_path = local.poster_path || null;
-              id = local.id || id;
+              id = local.id;
               canonical = local.title || t;
+              enrichExtra = {
+                year: (local.release_date || local.first_air_date || '').slice(0, 4),
+                vote: local.vote_average || null,
+                mediaType: local._mediaType || 'movie',
+              };
             }
-            if (!poster_path) {
-              // Live search — pick an exact title match (most-voted) before falling back to top result
-              try {
-                const search = await apiFetch(`/api/tmdb/3/search/multi?query=${encodeURIComponent(t)}&page=1`);
-                const results = (search.results || []).filter(x => x.media_type === 'movie' || x.media_type === 'tv');
-                if (results.length) {
-                  const titleOf = x => x.title || x.name || '';
-                  const exact = results.filter(x => normTitle(titleOf(x)) === nt).sort((a, b) => (b.vote_count || 0) - (a.vote_count || 0));
-                  const r = exact[0] || results[0];
-                  poster_path = r.poster_path;
-                  id = r.id;
-                  canonical = titleOf(r) || t;
-                  enrichExtra = { year: (r.release_date || r.first_air_date || '').slice(0,4), vote: r.vote_average, mediaType: r.media_type || 'movie' };
+            if (id == null || !poster_path) {
+              const hit = await curatorResolveTitle(t);
+              if (hit && hit.id != null) {
+                if (id == null) {
+                  id = hit.id;
+                  canonical = hit.title || t;
+                  enrichExtra = { year: hit.year || '', vote: hit.vote || null, mediaType: hit.mediaType || 'movie' };
+                  poster_path = hit.poster_path || null;
+                } else if (!poster_path && String(hit.id) === String(id)) {
+                  poster_path = hit.poster_path || null;
                 }
-              } catch (e) {}
+              }
             }
+            if (id == null) return null;
             return {title: canonical, suggestedTitle: t, type: 'suggested', poster_path, id, year: enrichExtra.year || '', vote: enrichExtra.vote || null, mediaType: enrichExtra.mediaType || 'movie' };
           }));
           const excluded = getExcludedKeys();
@@ -336,56 +405,82 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
             // Skip if already in any list (by id OR by normalized canonical/suggested title)
             if (excluded.has(key) || loggedIds.has(String(item.id)) || seenTitles.has(nt) || seenTitles.has(nst)) return;
             // Skip duplicates within this pick set (normalized title)
-            if (curatorPicks.some(p => normTitle(p.title) === nt)) return;
-            curatorPicks.push(item);
+            if (picks.some(p => normTitle(p.title) === nt)) return;
+            picks.push(item);
           });
+          }
         } catch(e){}
       }
       // BATCH_RATE: [ {title, suggested_rating, reason} ... ]
+      // Resolve each title before the card exists. An unresolved row is skipped
+      // so Apply cannot store a Date.now() id that For You will not recognize.
       const batchMatch = fullText.match(/BATCH_RATE:\s*(\[[\s\S]*?\])/i);
       if (batchMatch) {
         try {
           const arr = JSON.parse(batchMatch[1]);
           if (Array.isArray(arr)) {
-            arr.slice(0,6).forEach(b => {
-              if (b.title) curatorPicks.push({title: b.title, type: 'batch', rating: b.suggested_rating, reason: b.reason || ''});
+            const resolved = await Promise.all(arr.slice(0, 6).map(async (b) => {
+              if (!b || !b.title) return null;
+              const hit = await curatorResolveTitle(b.title);
+              if (!hit || hit.id == null) return null;
+              return {
+                title: hit.title || b.title,
+                type: 'batch',
+                rating: curatorStarRating(b.suggested_rating),
+                reason: b.reason || '',
+                id: hit.id,
+                poster_path: hit.poster_path || null,
+                mediaType: hit.mediaType || 'movie',
+                year: hit.year || '',
+              };
+            }));
+            const normTitle = s => String(s || '').toLowerCase().replace(/\(\d{4}\)/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
+            resolved.filter(Boolean).forEach(item => {
+              if (picks.some(p => p.id === item.id && (p.mediaType || 'movie') === (item.mediaType || 'movie'))) return;
+              if (picks.some(p => normTitle(p.title) === normTitle(item.title))) return;
+              picks.push(item);
             });
           }
         } catch(e){}
       }
 
-      if (!curatorPicks.length) return;
+      if (sendGen != null && sendGen !== _curatorSendGen) return 0;
+      if (!picks.length || !parentDiv) return 0;
+      curatorPicks = picks;
 
       const wrap = document.createElement('div');
       wrap.className = 'suggested-card mt-2 space-y-2 border border-red-900/30 bg-zinc-950/50 rounded-2xl p-1';
       wrap.innerHTML = `<div class="text-[9px] uppercase tracking-[1px] text-red-400/80 px-1.5 py-0.5">Curator picks — act on them</div>`;
 
-      curatorPicks.forEach((p, i) => {
+      picks.forEach((p) => {
         const row = document.createElement('div');
-        row.className = 'curator-pick-row flex items-center gap-2 text-sm bg-zinc-950 border border-zinc-800 rounded-2xl px-2 py-1';
         const pTitleSafe = escapeHtml(p.title || 'Untitled'); // LLM-sourced — must escape before any innerHTML use
+        const star = curatorStarRating(p.rating);
         if (p.type === 'batch') {
+          row.className = 'curator-pick-row flex items-center gap-2 text-sm bg-zinc-950 border border-zinc-800 rounded-2xl px-2 py-1';
           row.innerHTML = `
-            <input type="checkbox" class="accent-red-600" checked data-idx="${i}">
+            <input type="checkbox" class="accent-red-600" checked>
             <span class="flex-1 truncate">${pTitleSafe}</span>
-            <span class="text-[11px] text-amber-400">${p.rating || 4}★</span>
+            <span class="text-[11px] text-amber-400">${star}★</span>
             <button class="text-[11px] px-2 py-0.5 rounded-xl bg-emerald-700 text-white" data-apply-batch>Apply</button>
           `;
         } else {
+          row.className = 'curator-pick-card';
           const posterHtml = p.poster_path
-            ? `<img src="https://image.tmdb.org/t/p/w185${p.poster_path}" class="w-24 h-36 rounded-lg object-cover flex-shrink-0 border border-zinc-700" alt="${pTitleSafe} poster">`
-            : `<div class="w-24 h-36 bg-zinc-800 rounded-lg flex-shrink-0 flex items-center justify-center text-2xl text-zinc-500">📽️</div>`;
-          const pYear = p.year || '';
-          const imdbUrl = `https://www.imdb.com/find/?q=${encodeURIComponent(p.title + (pYear ? ' ' + pYear : ''))}&s=tt&ttype=ft`;
-          const rtHref = rtUrl(p.title, p._mediaType || 'movie');
-          const voteStr = p.vote ? `<span class="text-[11px] text-amber-400/90 font-semibold">${p.vote.toFixed(1)}★</span>` : '';
+            ? `<img src="https://image.tmdb.org/t/p/w185${p.poster_path}" class="curator-pick-poster" alt="${pTitleSafe} poster">`
+            : `<div class="curator-pick-poster curator-pick-fallback">📽️</div>`;
+          const pYear = escapeHtml(p.year || '');
+          const imdbUrl = `https://www.imdb.com/find/?q=${encodeURIComponent(p.title + (p.year ? ' ' + p.year : ''))}&s=tt&ttype=ft`;
+          const rtHref = rtUrl(p.title, p.mediaType || p._mediaType || 'movie');
+          const voteNum = Number(p.vote);
+          const voteStr = Number.isFinite(voteNum) && voteNum > 0 ? `<span class="text-[11px] text-amber-400/90 font-semibold">${voteNum.toFixed(1)}★</span>` : '';
           const yearStr = pYear ? `<span class="text-[11px] text-zinc-500">${pYear}</span>` : '';
           row.innerHTML = `
-            <div class="flex items-center gap-2.5 flex-1 min-w-0">
+            <div class="curator-pick-card-main">
               ${posterHtml}
-              <div class="flex flex-col min-w-0 gap-1">
-                <span class="truncate font-semibold text-[15px] leading-snug">${pTitleSafe}</span>
-                <div class="flex items-center gap-1.5 flex-wrap">
+              <div class="curator-pick-copy">
+                <div class="curator-pick-title">${pTitleSafe}</div>
+                <div class="curator-pick-meta">
                   ${yearStr}${voteStr}
                   <a href="${imdbUrl}" target="_blank" rel="noopener"
                      class="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-[#f5c518] text-black font-bold no-underline hover:brightness-90 leading-none flex-shrink-0">
@@ -398,49 +493,49 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
                 </div>
               </div>
             </div>
-            <div class="flex flex-col gap-1 flex-shrink-0">
-              <button class="text-[11px] px-2.5 py-1 rounded-xl bg-emerald-700 text-white" data-add-towatch>+ Watch</button>
-              <button class="text-[11px] px-2.5 py-1 rounded-xl border border-zinc-700" data-mark-watched>Rate</button>
-              <div class="flex gap-1">
-                <button class="flex-1 text-[11px] px-1.5 py-1 rounded-xl border border-zinc-700 text-zinc-300" data-pass>Pass</button>
-                <button class="flex-1 text-[11px] px-1.5 py-1 rounded-xl border border-zinc-700 text-zinc-600 hidden" data-trailer title="Watch trailer">▶</button>
-              </div>
+            <div class="curator-pick-card-actions">
+              <button class="bg-emerald-700 text-white" data-add-towatch>Queue</button>
+              <button class="border border-zinc-700 text-zinc-200" data-mark-watched>Rate</button>
+              <button class="border border-zinc-700 text-zinc-300" data-pass>Pass</button>
+              <button class="border border-zinc-700 text-zinc-600 hidden" data-trailer title="Watch trailer">▶</button>
             </div>
           `;
         }
         wrap.appendChild(row);
 
-        // wire (note: after append)
+        // wire (note: after append). Identity comes from the enriched pick, not a
+        // same-title row in the rec pool and not a fresh Date.now() id.
         setTimeout(() => {
+          const found = curatorLibraryItem(p);
+          const spend = (btn) => { if (btn) btn.disabled = true; row.style.opacity = '0.4'; };
           const addTw = row.querySelector('[data-add-towatch]');
           if (addTw) addTw.onclick = () => {
-            const found = currentRecPool.find(x => x.title && x.title.toLowerCase() === p.title.toLowerCase()) || {title: p.title, id: p.id || Date.now()+i, poster_path: p.poster_path };
+            if (!found) return;
+            spend(addTw);
             addToToWatch(found);
-            row.style.opacity = '0.4';
           };
           const markW = row.querySelector('[data-mark-watched]');
           if (markW) markW.onclick = () => {
-            const found = currentRecPool.find(x => x.title && x.title.toLowerCase() === p.title.toLowerCase()) || {title: p.title, id: p.id || Date.now()+i, poster_path: p.poster_path };
+            if (!found) return;
             openInlineRatingPrompt(row, found, r => {
+              spend(markW);
               addToWatched(found, r);
-              row.style.opacity = '0.4';
             }, { hideButtons: Array.from(row.querySelectorAll('button')) });
           };
           const passPick = row.querySelector('[data-pass]');
           if (passPick) passPick.onclick = () => {
-            const found = currentRecPool.find(x => x.title && x.title.toLowerCase() === p.title.toLowerCase()) || {title: p.title, id: p.id || Date.now()+i, poster_path: p.poster_path, _mediaType: p.mediaType || 'movie' };
+            if (!found) return;
+            spend(passPick);
             if (typeof addToNotInterested === 'function') addToNotInterested(found);
-            row.style.opacity = '0.3';
             if (currentRecPool.length) recomputeRecommendations();
           };
           const chk = row.querySelector('input[type="checkbox"]');
           const apply = row.querySelector('[data-apply-batch]');
           if (apply && chk) {
             apply.onclick = () => {
-              if (!chk.checked) return;
-              const found = currentRecPool.find(x => x.title && x.title.toLowerCase() === p.title.toLowerCase()) || {title: p.title, id: p.id || Date.now()+i, poster_path: p.poster_path };
-              addToWatched(found, p.rating || 4);
-              row.style.opacity = '0.3';
+              if (!chk.checked || !found) return;
+              spend(apply);
+              addToWatched(found, star);
             };
           }
 
@@ -465,16 +560,15 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
           }
 
           // Make the thumbnail (poster) + title area clickable for quick bio/detail modal (consistent with recs and search)
-          if (p.type !== 'batch') {
-            const posterEl = row.querySelector('img') || row.querySelector('div.w-10');
-            const titleArea = row.querySelector('.flex.items-center.gap-2.flex-1') || row.querySelector('span.truncate');
+          if (p.type !== 'batch' && found) {
+            const posterEl = row.querySelector('.curator-pick-poster');
+            const titleArea = row.querySelector('.curator-pick-title');
             [posterEl, titleArea].forEach(el => {
               if (el) {
                 el.style.cursor = 'pointer';
                 el.title = 'View details';
                 el.onclick = (ev) => {
                   ev.stopPropagation();
-                  const found = currentRecPool.find(x => x.title && x.title.toLowerCase() === p.title.toLowerCase()) || {title: p.title, id: p.id || Date.now()+i, poster_path: p.poster_path };
                   openModal(found).catch(()=>{});
                 };
               }
@@ -484,6 +578,7 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
       });
 
       parentDiv.appendChild(wrap);
+      return picks.length;
     }
 
     function clearCuratorChat() {
@@ -673,8 +768,12 @@ ${Object.keys(grounding).length ? `=== GROUNDING (supplementary metadata) ===\n`
       const cloudSaveBtn = document.getElementById('settings-cloud-save');
       if (cloudSaveBtn) cloudSaveBtn.onclick = async () => {
         setCloudStatus('Saving...', '#fbbf24');
-        await pushToServer(true);
-        setCloudStatus('Saved (' + watchedList.length + ' watched, ' + toWatchList.length + ' queued)', '#4ade80');
+        try {
+          await pushToServer(true);
+          setCloudStatus('Saved (' + watchedList.length + ' watched, ' + toWatchList.length + ' queued)', '#4ade80');
+        } catch (err) {
+          setCloudStatus((err && err.message) ? err.message : 'Cloud save failed', '#f87171');
+        }
       };
 
       const cloudLoadBtn = document.getElementById('settings-cloud-load');
