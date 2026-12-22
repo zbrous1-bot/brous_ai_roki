@@ -2067,7 +2067,7 @@
         if (typeof setPoolProgress === 'function') setPoolProgress(currentRecPool.length ? `Scoring ${currentRecPool.length} titles…` : '');
         if (!currentRecPool.length) {
           if (grid && !grid.querySelector('.rec-card')) {
-            grid.innerHTML = `<div class="text-center py-8 text-zinc-400 text-sm col-span-full">No results loaded. Set the password in Settings → Advanced, then refresh.</div>`;
+            grid.innerHTML = `<div class="text-center py-8 text-zinc-400 text-sm col-span-full">No results loaded. Set the password in Settings → Streaming, then refresh.</div>`;
           }
         } else {
           recomputeRecommendations();
@@ -2075,8 +2075,8 @@
       } catch (e) {
         if (poolGen !== _poolGen) return;
         console.error('[Recs] Refresh pool failed:', e);
-        let poolMsg = 'Failed to load recommendations. Check Settings → Advanced, then your connection.';
-        if (e.status === 401) poolMsg = 'Wrong password. Set it in Settings → Advanced.';
+        let poolMsg = 'Failed to load recommendations. Check Settings → Streaming, then your connection.';
+        if (e.status === 401) poolMsg = 'Wrong password. Set it in Settings → Streaming.';
         if (grid && !grid.querySelector('.rec-card')) {
           grid.innerHTML = `<div class="text-center py-8 text-red-400 text-sm col-span-full">${poolMsg}</div>`;
         } else if (typeof setPoolProgress === 'function') {
@@ -2224,7 +2224,7 @@
           });
         }
         if (!mapped.length) {
-          if (poolGen === _poolGen) leaveFailedKeywordPool(grid, `<div class="empty-state col-span-full"><span class="empty-state-icon">🎥</span><div class="text-zinc-300 font-medium">No found-footage titles loaded</div><div class="text-zinc-500 text-xs mt-1">Check Settings → Advanced, or your connection.</div></div>`);
+          if (poolGen === _poolGen) leaveFailedKeywordPool(grid, `<div class="empty-state col-span-full"><span class="empty-state-icon">🎥</span><div class="text-zinc-300 font-medium">No found-footage titles loaded</div><div class="text-zinc-500 text-xs mt-1">Check Settings → Streaming, or your connection.</div></div>`);
           return;
         }
         await attachImdbRatings(mapped);
@@ -2328,7 +2328,7 @@
           });
         }
         if (!mapped.length) {
-          if (poolGen === _poolGen) leaveFailedKeywordPool(grid, `<div class="empty-state col-span-full"><span class="empty-state-icon">🐙</span><div class="text-zinc-300 font-medium">No cosmic-horror titles loaded</div><div class="text-zinc-500 text-xs mt-1">Check Settings → Advanced, or your connection.</div></div>`);
+          if (poolGen === _poolGen) leaveFailedKeywordPool(grid, `<div class="empty-state col-span-full"><span class="empty-state-icon">🐙</span><div class="text-zinc-300 font-medium">No cosmic-horror titles loaded</div><div class="text-zinc-500 text-xs mt-1">Check Settings → Streaming, or your connection.</div></div>`);
           return;
         }
         await attachImdbRatings(mapped);

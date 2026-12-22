@@ -300,13 +300,13 @@ function isCloseNameMatch(query, name) {
         console.error('[Horror Roki] Search failed:', e);
         let displayMsg;
         if (e.status === 401 || e.message.includes('Unauthorized') || e.message.includes('password')) {
-          displayMsg = 'Password required or incorrect. Set it in Settings → Advanced.';
+          displayMsg = 'Password required or incorrect. Set it in Settings → Streaming.';
         } else if (e.details && e.details.error) {
           displayMsg = e.details.error;
         } else if (e.message) {
           displayMsg = e.message;
         } else {
-          displayMsg = 'Error fetching data. Check the password in Settings → Advanced, or your connection.';
+          displayMsg = 'Error fetching data. Check the password in Settings → Streaming, or your connection.';
         }
         container.innerHTML = `<div class="text-center py-6 text-red-400">${escapeHtml(displayMsg)}</div>`;
       }

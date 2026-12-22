@@ -542,7 +542,7 @@
 
         // Helpful console note for first-time setup (password is required for the Worker)
         if (!Store.getItem('brous_password')) {
-          console.log('%c[Horror Roki] No API password set yet. Open Settings → Advanced. (On the live site, leave API Endpoint Base empty.)', 'color:#f59e0b');
+          console.log('%c[Horror Roki] No API password set yet. Open Settings → Streaming. (On the live site, leave API Endpoint Base empty.)', 'color:#f59e0b');
         }
 
         // Visible confirmation that JS booted successfully
@@ -592,7 +592,7 @@
       }
 
       if (verifyRes.status === 401) {
-        alert('Wrong password — the Worker rejected it. Not saved. Set it again in Settings → Advanced.');
+        alert('Wrong password — the Worker rejected it. Not saved. Set it again in Settings → Streaming.');
         return;
       }
       if (!verifyRes.ok) {

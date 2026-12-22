@@ -10,17 +10,40 @@
     // Bumped on profile switch so a pull that started for the previous person
     // cannot write its body into the person who is active when the response arrives.
     let _syncEpoch = 0;
-    // Bumped on every local library edit. A pull that overlaps an edit merges
-    // instead of treating the server copy as authoritative.
+    // Bumped on every local library edit, so a pull that overlaps an edit does not
+    // replace the chat history.
     let _libraryRev = 0;
     let _pullDiverged = false;
+    // Per profile: savedAt is the cloud version this device last matched. baseline is
+    // what the lists held in that version. Both are kept in localStorage. Without them a
+    // freshly opened app cannot tell "deleted on my phone" from "added on this device".
     const _syncStateByProfile = Object.create(null);
     function bumpSyncEpoch() { _syncEpoch++; }
-    function noteLocalEdit() { _libraryRev++; }
+    function noteLocalEdit() {
+      _libraryRev++;
+      // With two tabs open, the stored baseline must belong to the tab whose lists are
+      // about to be stored, or the other tab's additions would later look like deletions.
+      _saveSyncState(Store.getProfile());
+    }
+    function _syncStateKey(id) { return 'brous_sync_base__' + id; }
     function _getSyncState(profileId) {
       const id = profileId || Store.getProfile();
-      if (!_syncStateByProfile[id]) _syncStateByProfile[id] = { savedAt: null, baseline: null };
+      if (!_syncStateByProfile[id]) {
+        const state = { savedAt: null, baseline: null };
+        try {
+          const saved = JSON.parse(Store.getItem(_syncStateKey(id)) || 'null');
+          if (saved && saved.savedAt && saved.baseline && typeof saved.baseline === 'object') {
+            state.savedAt = saved.savedAt;
+            state.baseline = saved.baseline;
+          }
+        } catch (_) {}
+        _syncStateByProfile[id] = state;
+      }
       return _syncStateByProfile[id];
+    }
+    function _saveSyncState(id) {
+      const state = _getSyncState(id);
+      if (state.savedAt && state.baseline) Store.setItem(_syncStateKey(id), JSON.stringify(state));
     }
 
     // Relative — /api/* is now served on this same domain via Pages Functions
@@ -70,68 +93,130 @@
       return serverData;
     }
 
-    // Snapshot of list contents from the last point where local state was known to
-    // match the server exactly (right after a clean push or a pull that did not
-    // have to keep local-only edits). Used by _mergeItemLists to tell "this item
-    // is genuinely new from another device" apart from "I deliberately removed
-    // this item locally and the server just hasn't heard about it yet".
+    const _SYNC_LISTS = ['watched', 'to_watch', 'disliked', 'not_interested'];
     function _itemKey(w) { return `${w.id}:${w._mediaType || 'movie'}`; }
-    function _captureSyncBaseline(profileId) {
-      _getSyncState(profileId).baseline = {
-        watched: new Set((watchedList || []).map(_itemKey)),
-        to_watch: new Set((toWatchList || []).map(_itemKey)),
-        disliked: new Set((dislikedList || []).map(_itemKey)),
-        not_interested: new Set((notInterestedList || []).map(_itemKey))
-      };
+    // Short fingerprint of an item, so the baseline can tell "edited" from "untouched"
+    // without storing a second copy of the library.
+    function _itemSig(item) {
+      const str = JSON.stringify(item);
+      let h = 0x811c9dc5;
+      for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 0x01000193);
+      return (h >>> 0).toString(36);
     }
-    function _listSig(list) {
-      return (list || []).map(w => _itemKey(w) + '|' + (w.rating ?? '') + '|' + (w.title || w.name || '')).join('\n');
+    function _localLists() {
+      return { watched: watchedList, to_watch: toWatchList, disliked: dislikedList, not_interested: notInterestedList };
     }
-
-    // Union-merge by id+mediaType. The local copy wins on overlap.
-    // A server item whose key is in baselineKeys was removed locally since the
-    // last clean sync, so it stays removed. When honorRemoteDeletes is set, a
-    // local item that was in the baseline and is gone from the server was deleted
-    // on another device and is dropped.
-    function _mergeItemLists(localList, serverList, baselineKeys, honorRemoteDeletes) {
-      const key = _itemKey;
-      const serverKeys = new Set((serverList || []).map(key));
-      const merged = new Map();
-      for (const item of (localList || [])) {
-        const k = key(item);
-        if (honorRemoteDeletes && baselineKeys && baselineKeys.has(k) && !serverKeys.has(k)) continue;
-        merged.set(k, item);
-      }
-      for (const item of (serverList || [])) {
-        const k = key(item);
-        if (merged.has(k)) continue;
-        if (baselineKeys && baselineKeys.has(k)) continue;
-        merged.set(k, item);
-      }
-      return Array.from(merged.values());
+    // { listName: [[key, sig], ...] } in list order.
+    function _makeBaseline(lists) {
+      const out = {};
+      _SYNC_LISTS.forEach(n => {
+        out[n] = sanitizeLibraryList(lists[n]).map(it => [_itemKey(it), _itemSig(it)]);
+      });
+      return out;
     }
 
-    function _applyPulledLibrary(serverData, baseline, honorRemoteDeletes) {
-      const pull = (localList, serverList, baselineKeys) => {
-        if (!Array.isArray(serverList)) return { list: localList, diverged: false };
-        const merged = _mergeItemLists(localList, sanitizeLibraryList(serverList), baselineKeys, honorRemoteDeletes);
-        return { list: merged, diverged: _listSig(merged) !== _listSig(serverList) };
-      };
-      const base = baseline || {};
-      const watched = pull(watchedList, serverData.watched, base.watched);
-      const toWatch = pull(toWatchList, serverData.to_watch, base.to_watch);
-      const disliked = pull(dislikedList, serverData.disliked, base.disliked);
-      const passed = pull(notInterestedList, serverData.not_interested, base.not_interested);
-      watchedList = watched.list;
-      toWatchList = toWatch.list;
-      dislikedList = disliked.list;
-      notInterestedList = passed.list;
+    // Three-way merge of the whole library: this device, the cloud, and the version they
+    // last agreed on (baseline). Whichever side changed a title since then wins, whether
+    // the change was an edit, a removal or a move. If both changed it, the newer rating
+    // (_ts) wins. With no baseline (first sync on this device) nothing is known to have
+    // been deleted, so titles from both sides are kept.
+    function _mergeLibrary(localLists, serverLists, baseline) {
+      const L = {}, S = {}, B = {};
+      const index = list => new Map(list.map(it => [_itemKey(it), it]));
+      _SYNC_LISTS.forEach(n => {
+        L[n] = index(sanitizeLibraryList(localLists[n]));
+        S[n] = index(sanitizeLibraryList(serverLists[n]));
+        B[n] = new Map((baseline && baseline[n]) || []);
+      });
+      const ts = it => Number(it && it._ts) || 0;
+      const others = (sides, name, k) => _SYNC_LISTS.filter(n => n !== name && sides[n].has(k));
+      const dropServer = new Set(); // `${list}|${key}` that lost to a newer local move
+      const out = {};
+
+      const localOnly = {};
+      _SYNC_LISTS.forEach(n => {
+        localOnly[n] = [];
+        L[n].forEach((it, k) => {
+          if (S[n].has(k)) return;
+          const inBase = B[n].has(k);
+          if (inBase && B[n].get(k) === _itemSig(it)) return; // untouched here, removed elsewhere
+          // A title lives on one list. If the other device also moved it, newer wins.
+          const rivals = others(S, n, k).filter(o => !B[o].has(k));
+          if (rivals.length) {
+            if (ts(it) <= Math.max(...rivals.map(o => ts(S[o].get(k))))) return;
+            rivals.forEach(o => dropServer.add(o + '|' + k));
+          }
+          localOnly[n].push(it);
+        });
+      });
+
+      _SYNC_LISTS.forEach(n => {
+        const pick = (k) => {
+          const l = L[n].get(k), s = S[n].get(k), b = B[n].get(k);
+          if (dropServer.has(n + '|' + k)) return null;
+          if (!l) {
+            if (b === undefined) return s;                        // added elsewhere
+            if (b === _itemSig(s) || others(L, n, k).length) return null; // removed or moved here
+            return s;                                             // removed here, edited elsewhere
+          }
+          const ls = _itemSig(l), ss = _itemSig(s);
+          if (ls === ss || ls === b) return s;
+          if (ss === b) return l;
+          if (ts(l) !== ts(s)) return ts(l) > ts(s) ? l : s;
+          return b === undefined ? s : l;
+        };
+        const serverKeys = [...S[n].keys()];
+        const serverUntouched = !!baseline && serverKeys.join() === [...B[n].keys()].join();
+        if (serverUntouched) {
+          // Nothing added, removed or reordered in the cloud: keep this device's order.
+          const mine = new Set(localOnly[n]);
+          const rows = [];
+          L[n].forEach((it, k) => {
+            const row = S[n].has(k) ? pick(k) : (mine.has(it) ? it : null);
+            if (row) rows.push(row);
+          });
+          serverKeys.forEach(k => {
+            const row = L[n].has(k) ? null : pick(k);
+            if (row) rows.push(row);
+          });
+          out[n] = rows;
+        } else {
+          out[n] = [...localOnly[n], ...serverKeys.map(pick).filter(Boolean)];
+        }
+      });
+      return out;
+    }
+
+    // Merge a cloud copy into the in-memory lists. Returns true when this device has
+    // changes the cloud does not.
+    function _applyPulledLibrary(serverData, state, profileId) {
+      const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+      // KV can serve an older copy for a minute after a save. Merging it would read this
+      // device's own recent changes as deletions made elsewhere.
+      if (state.savedAt && serverData.saved_at && serverData.saved_at < state.savedAt) {
+        return !same(_makeBaseline(_localLists()), state.baseline);
+      }
+      const local = _localLists();
+      const server = {};
+      _SYNC_LISTS.forEach(n => { server[n] = Array.isArray(serverData[n]) ? serverData[n] : local[n]; });
+      const merged = _mergeLibrary(local, server, state.baseline);
+      watchedList = merged.watched;
+      toWatchList = merged.to_watch;
+      dislikedList = merged.disliked;
+      notInterestedList = merged.not_interested;
       Store.setItem('horror_roki_watched', JSON.stringify(watchedList));
       Store.setItem('horror_roki_towatch', JSON.stringify(toWatchList));
       Store.setItem('horror_roki_disliked', JSON.stringify(dislikedList));
       Store.setItem('horror_roki_not_interested', JSON.stringify(notInterestedList));
-      watchedIds = new Set([...toWatchList, ...watchedList, ...dislikedList, ...notInterestedList].map(w => `${w.id}:${w._mediaType || 'movie'}`));
-      return watched.diverged || toWatch.diverged || disliked.diverged || passed.diverged;
+      watchedIds = new Set([...toWatchList, ...watchedList, ...dislikedList, ...notInterestedList].map(_itemKey));
+      // The cloud copy is now the shared ancestor, even if local changes are still unsent.
+      const serverBase = _makeBaseline(server);
+      if (serverData.saved_at) {
+        state.savedAt = serverData.saved_at;
+        state.baseline = serverBase;
+        _saveSyncState(profileId);
+      }
+      return !same(_makeBaseline(merged), serverBase);
     }
 
     let _pushInFlight = null; // promise for the currently-running doPush, or null when idle
@@ -154,19 +239,23 @@
           synced_at: new Date().toISOString(),
           base_synced_at: state.savedAt
         };
+        // Taken now, not after the save: an edit made while the request is in flight is
+        // not part of what the cloud receives.
+        const sentBaseline = _makeBaseline(payload);
         try {
           const path = forceThisAttempt ? '/api/data?force=1' : '/api/data';
           const r = await _dataFetch(path, { method: 'POST', body: payload, profile: profileAtStart });
-          if (_syncEpoch !== epochAtStart || Store.getProfile() !== profileAtStart) return;
           if (!r || !r.saved_at) {
             const err = new Error('Cloud save was not confirmed');
             err.status = 0;
             throw err;
           }
           state.savedAt = r.saved_at;
+          state.baseline = sentBaseline;
+          _saveSyncState(profileAtStart);
+          if (_syncEpoch !== epochAtStart || Store.getProfile() !== profileAtStart) return;
           console.log('[Brous] Cloud save OK:', r);
           setSyncLabel('✓ Saved', '#4ade80');
-          _captureSyncBaseline(profileAtStart);
         } catch (e) {
           if (_syncEpoch !== epochAtStart || Store.getProfile() !== profileAtStart) throw e;
           if (e.status === 409 && !retried) {
@@ -175,10 +264,9 @@
             try {
               const serverData = await _dataFetch('/api/data', { profile: profileAtStart });
               if (serverData && typeof serverData === 'object' && Store.getProfile() === profileAtStart && _syncEpoch === epochAtStart) {
-                _applyPulledLibrary(serverData, state.baseline, true);
+                _applyPulledLibrary(serverData, state, profileAtStart);
                 updateAllLibraryRenders(); renderPersonalStats();
                 if (serverData.saved_at) {
-                  state.savedAt = serverData.saved_at;
                   merged = true;
                 } else {
                   // Worker that does not return saved_at cannot satisfy the guard.
@@ -258,21 +346,16 @@
       }
       if (_syncEpoch !== epoch || Store.getProfile() !== profileAtStart) return null;
       const state = _getSyncState(profileAtStart);
-      const baselineAtStart = state.baseline;
       const revAtStart = _libraryRev;
       try {
         const serverData = await _dataFetch('/api/data', { profile: profileAtStart });
         if (_syncEpoch !== epoch || Store.getProfile() !== profileAtStart) return null;
         if (!serverData || typeof serverData !== 'object') return null;
-        if (serverData.saved_at) state.savedAt = serverData.saved_at;
-        const honorRemoteDeletes = _libraryRev === revAtStart;
-        _pullDiverged = _applyPulledLibrary(serverData, baselineAtStart, honorRemoteDeletes);
-        if (Array.isArray(serverData.chat_history) && serverData.chat_history.length > 0 && honorRemoteDeletes) {
+        _pullDiverged = _applyPulledLibrary(serverData, state, profileAtStart);
+        if (Array.isArray(serverData.chat_history) && serverData.chat_history.length > 0 && _libraryRev === revAtStart) {
           chatHistory = serverData.chat_history;
           Store.setItem('horror_roki_chat', JSON.stringify(chatHistory));
         }
-        if (_syncEpoch !== epoch || Store.getProfile() !== profileAtStart) return null;
-        if (!_pullDiverged) _captureSyncBaseline(profileAtStart);
         _refreshAfterPull();
         setSyncLabel('✓ Synced', '#4ade80');
         console.log('[Brous] Cloud load OK ✓');

@@ -63,7 +63,7 @@ export default {
       if (request.method !== 'GET' || !tmdbAllowed) {
         return jsonError('TMDB path not allowed', 403, request);
       }
-      if (await isTmdbRateLimited(request, env)) {
+      if (isTmdbRateLimited(request)) {
         return jsonError('Too many catalog requests. Try again in a minute.', 429, request);
       }
       const tmdbUrl = new URL(`https://api.themoviedb.org${tmdbPath}${url.search}`);
@@ -365,7 +365,9 @@ export default {
       if (request.method === 'GET') {
         const data = await env.DATA_KV.get(DATA_KEY, { type: 'json' }) || {};
         const meta = await env.DATA_KV.get(DATA_KEY + '_meta', { type: 'json' });
-        if (meta && meta.saved_at) data.saved_at = meta.saved_at;
+        // The library carries its own version. KV can serve the library and the _meta entry
+        // from different moments, so _meta is only a fallback for data saved before this.
+        if (!data.saved_at && meta && meta.saved_at) data.saved_at = meta.saved_at;
         return jsonResponse(data, 200, request);
       }
 
@@ -420,7 +422,7 @@ export default {
 
         const count = (payload.watched||[]).length + (payload.to_watch||[]).length;
         const saved_at = new Date().toISOString();
-        await env.DATA_KV.put(DATA_KEY, JSON.stringify(payload));
+        await env.DATA_KV.put(DATA_KEY, JSON.stringify({ ...payload, saved_at }));
         await env.DATA_KV.put(DATA_KEY + '_meta', JSON.stringify({ saved_at, count }));
         return jsonResponse({ success: true, saved_at, count }, 200, request);
       }
@@ -552,8 +554,27 @@ async function bumpCounter(request, env, prefix, max, windowSeconds) {
   }
 }
 
-async function isTmdbRateLimited(request, env) {
-  return bumpCounter(request, env, 'tmdblimit', TMDB_RATE_MAX, TMDB_RATE_WINDOW);
+// TMDB requests are counted in memory, not KV. One picks refresh makes 80+ TMDB calls,
+// and the KV free tier allows only 1,000 writes a day for the whole account, so a KV
+// write per request used up the quota in about a dozen refreshes. Counts are per Worker
+// isolate and reset when it recycles: a looser limit, fine for read-only catalog data.
+const TMDB_RATE_MAX_IPS = 5000;
+const _tmdbHits = new Map(); // ip -> { count, resetAt }
+
+function isTmdbRateLimited(request) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  const now = Date.now();
+  let hit = _tmdbHits.get(ip);
+  if (!hit || now >= hit.resetAt) {
+    if (_tmdbHits.size >= TMDB_RATE_MAX_IPS) {
+      for (const [k, v] of _tmdbHits) if (now >= v.resetAt) _tmdbHits.delete(k);
+      if (_tmdbHits.size >= TMDB_RATE_MAX_IPS) _tmdbHits.clear();
+    }
+    hit = { count: 0, resetAt: now + TMDB_RATE_WINDOW * 1000 };
+    _tmdbHits.set(ip, hit);
+  }
+  hit.count++;
+  return hit.count > TMDB_RATE_MAX;
 }
 
 async function isLlmRateLimited(request, env) {
@@ -602,7 +623,7 @@ async function requirePassword(request, env) {
 
 // ===================== Play queue =====================
 const PLAY_JOB_TTL_MS = 45 * 1000;       // a job nobody claims in this long is dropped
-const ENGINE_ONLINE_MS = 15 * 1000;      // engine counts as online if it polled this recently
+const ENGINE_ONLINE_MS = 35 * 1000;      // engine polls every 10s; allow a couple of missed polls
 const PLAY_MIN_GAP_MS = 2 * 1000;        // at most one new job every couple of seconds
 
 let _playSchemaReady = false;

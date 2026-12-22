@@ -420,11 +420,11 @@
       } catch (e) {
         if (reset) {
           console.error('[Horror Roki] Discover failed:', e, 'URL attempted:', url);
-          let hint = 'Check the password in Settings → Advanced, or your connection.';
+          let hint = 'Check the password in Settings → Streaming, or your connection.';
           if (apiBase) hint += ` (Using custom base: ${apiBase})`;
           let displayMsg;
           if (e.status === 401 || e.message.includes('Unauthorized') || e.message.includes('password')) {
-            displayMsg = 'Password required or incorrect. Set it in Settings → Advanced.';
+            displayMsg = 'Password required or incorrect. Set it in Settings → Streaming.';
           } else if (e.details && e.details.error) {
             displayMsg = e.details.error;
             if (e.details.availableSecrets) {
